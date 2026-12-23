@@ -3,11 +3,13 @@
 #include "core/process.h"
 #include "core/util.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -15,16 +17,6 @@
 #endif
 
 #define EZ_CACHE_DIR ".eazybuild"
-
-static const char *const k_runtime_headers[] = {
-    "eazybuild.h",    "core/util.h",   "core/process.h",  "build/sources.h",
-    "build/compdb.h", "build/tasks.h", "build/depfile.h",
-};
-
-static const char *const k_runtime_sources[] = {
-    "build/engine.c", "core/util.c",   "core/process.c",  "build/sources.c",
-    "build/compdb.c", "build/tasks.c", "build/depfile.c",
-};
 
 typedef struct {
     const char *build_file;
@@ -58,26 +50,113 @@ static void print_usage(const char *prog)
             prog, EZ_CACHE_DIR);
 }
 
-static int try_runtime_dir(const char *candidate, char *out_dir, size_t out_size)
+static int ends_with(const char *s, const char *suffix)
 {
-    size_t hdr_count = sizeof(k_runtime_headers) / sizeof(k_runtime_headers[0]);
-    for (size_t i = 0; i < hdr_count; i++) {
-        char *path = ez_printf_alloc("%s/%s", candidate, k_runtime_headers[i]);
-        int ok = ez_file_exists(path);
-        free(path);
-        if (!ok) {
-            return 0;
+    size_t s_len = strlen(s);
+    size_t suf_len = strlen(suffix);
+    return s_len >= suf_len && strcmp(s + s_len - suf_len, suffix) == 0;
+}
+
+static int compare_cstr(const void *a, const void *b)
+{
+    const char *const *sa = a;
+    const char *const *sb = b;
+    return strcmp(*sa, *sb);
+}
+
+static void free_owned_strings(EzStrVec *owned)
+{
+    for (size_t i = 0; i < owned->count; i++) {
+        free((char *)owned->items[i]);
+    }
+    ez_strvec_free(owned);
+}
+
+static int is_dir(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void collect_runtime_dir_walk(const char *dir_path, EzStrVec *headers, EzStrVec *sources,
+                                     EzStrVec *owned)
+{
+    DIR *dir = opendir(dir_path);
+    if (!dir) {
+        return;
+    }
+
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        char *full_path = ez_printf_alloc("%s/%s", dir_path, entry->d_name);
+        struct stat st;
+        if (stat(full_path, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                collect_runtime_dir_walk(full_path, headers, sources, owned);
+                free(full_path);
+            } else if (S_ISREG(st.st_mode) && ends_with(entry->d_name, ".h")) {
+                ez_strvec_push(owned, full_path);
+                ez_strvec_push(headers, full_path);
+            } else if (S_ISREG(st.st_mode) && ends_with(entry->d_name, ".c")) {
+                ez_strvec_push(owned, full_path);
+                ez_strvec_push(sources, full_path);
+            } else {
+                free(full_path);
+            }
+        } else {
+            free(full_path);
         }
     }
 
-    size_t src_count = sizeof(k_runtime_sources) / sizeof(k_runtime_sources[0]);
-    for (size_t i = 0; i < src_count; i++) {
-        char *path = ez_printf_alloc("%s/%s", candidate, k_runtime_sources[i]);
-        int ok = ez_file_exists(path);
-        free(path);
-        if (!ok) {
-            return 0;
-        }
+    closedir(dir);
+}
+
+static int collect_runtime_files(const char *runtime_dir, EzStrVec *headers, EzStrVec *sources,
+                                 EzStrVec *owned)
+{
+    char *public_hdr = ez_printf_alloc("%s/eazybuild.h", runtime_dir);
+    ez_strvec_push(owned, public_hdr);
+    ez_strvec_push(headers, public_hdr);
+
+    char *core_dir = ez_printf_alloc("%s/core", runtime_dir);
+    char *build_dir = ez_printf_alloc("%s/build", runtime_dir);
+    collect_runtime_dir_walk(core_dir, headers, sources, owned);
+    collect_runtime_dir_walk(build_dir, headers, sources, owned);
+    free(build_dir);
+    free(core_dir);
+
+    if (headers->count > 0) {
+        qsort((void *)headers->items, headers->count, sizeof(*headers->items), compare_cstr);
+    }
+    if (sources->count > 0) {
+        qsort((void *)sources->items, sources->count, sizeof(*sources->items), compare_cstr);
+    }
+    return sources->count > 0 ? 0 : -1;
+}
+
+static int try_runtime_dir(const char *candidate, char *out_dir, size_t out_size)
+{
+    char *header = ez_printf_alloc("%s/eazybuild.h", candidate);
+    char *core_dir = ez_printf_alloc("%s/core", candidate);
+    char *build_dir = ez_printf_alloc("%s/build", candidate);
+    char *engine = ez_printf_alloc("%s/build/engine.c", candidate);
+    char *util = ez_printf_alloc("%s/core/util.c", candidate);
+
+    int ok = ez_file_exists(header) && is_dir(core_dir) && is_dir(build_dir) &&
+             ez_file_exists(engine) && ez_file_exists(util);
+
+    free(util);
+    free(engine);
+    free(build_dir);
+    free(core_dir);
+    free(header);
+
+    if (!ok) {
+        return 0;
     }
 
     if (!realpath(candidate, out_dir)) {
@@ -167,38 +246,34 @@ static int runner_matches_build_file(const char *runner_c, const char *build_abs
     return matches;
 }
 
-static int runtime_is_fresh(const char *runtime_dir, const char *runner_c, const char *runner_bin,
-                            const char *build_abs)
+static int runtime_is_fresh(const char *runner_c, const char *runner_bin, const char *runner_stamp,
+                            const char *build_abs, const EzStrVec *headers, const EzStrVec *sources,
+                            const EzStrVec *compile_cmd)
 {
     if (!runner_matches_build_file(runner_c, build_abs)) {
         return 0;
     }
-
-    time_t bin_mtime = 0;
-    time_t build_mtime = 0;
-    if (!ez_stat_mtime(runner_bin, &bin_mtime) || !ez_stat_mtime(build_abs, &build_mtime) ||
-        bin_mtime < build_mtime) {
+    if (!ez_cmd_stamp_matches(runner_stamp, compile_cmd)) {
         return 0;
     }
 
-    size_t hdr_count = sizeof(k_runtime_headers) / sizeof(k_runtime_headers[0]);
-    for (size_t i = 0; i < hdr_count; i++) {
-        char *path = ez_printf_alloc("%s/%s", runtime_dir, k_runtime_headers[i]);
-        time_t mtime = 0;
-        int ok = ez_stat_mtime(path, &mtime) && bin_mtime >= mtime;
-        free(path);
-        if (!ok) {
+    EzTime bin_mtime = {0};
+    EzTime build_mtime = {0};
+    if (!ez_stat_mtime_ts(runner_bin, &bin_mtime) || !ez_stat_mtime_ts(build_abs, &build_mtime) ||
+        ez_time_gt(build_mtime, bin_mtime)) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < headers->count; i++) {
+        EzTime mtime = {0};
+        if (!ez_stat_mtime_ts(headers->items[i], &mtime) || ez_time_gt(mtime, bin_mtime)) {
             return 0;
         }
     }
 
-    size_t src_count = sizeof(k_runtime_sources) / sizeof(k_runtime_sources[0]);
-    for (size_t i = 0; i < src_count; i++) {
-        char *path = ez_printf_alloc("%s/%s", runtime_dir, k_runtime_sources[i]);
-        time_t mtime = 0;
-        int ok = ez_stat_mtime(path, &mtime) && bin_mtime >= mtime;
-        free(path);
-        if (!ok) {
+    for (size_t i = 0; i < sources->count; i++) {
+        EzTime mtime = {0};
+        if (!ez_stat_mtime_ts(sources->items[i], &mtime) || ez_time_gt(mtime, bin_mtime)) {
             return 0;
         }
     }
@@ -273,47 +348,31 @@ static int write_runner_source(const char *runner_c, const char *build_abs)
     return 0;
 }
 
-static int compile_runner(const char *runtime_dir, const char *runner_c, const char *runner_bin,
-                          const CliOptions *opts)
+static void build_runner_compile_cmd(const char *runtime_dir, const char *runner_c,
+                                     const char *runner_bin, const EzStrVec *sources, EzStrVec *cmd,
+                                     EzStrVec *owned)
 {
     const char *cc = getenv("CC");
     if (!cc || cc[0] == '\0') {
         cc = "cc";
     }
 
-    EzStrVec cmd = {0};
-    EzStrVec owned = {0};
     char *include_flag = ez_printf_alloc("-I%s", runtime_dir);
-    ez_strvec_push(&owned, include_flag);
+    ez_strvec_push(owned, include_flag);
 
-    ez_strvec_push(&cmd, cc);
-    ez_strvec_push(&cmd, "-std=c11");
-    ez_strvec_push(&cmd, "-Wall");
-    ez_strvec_push(&cmd, "-Wextra");
-    ez_strvec_push(&cmd, include_flag);
-    ez_strvec_push(&cmd, runner_c);
+    ez_strvec_push(cmd, cc);
+    ez_strvec_push(cmd, "-std=c11");
+    ez_strvec_push(cmd, "-Wall");
+    ez_strvec_push(cmd, "-Wextra");
+    ez_strvec_push(cmd, include_flag);
+    ez_strvec_push(cmd, runner_c);
 
-    size_t src_count = sizeof(k_runtime_sources) / sizeof(k_runtime_sources[0]);
-    for (size_t i = 0; i < src_count; i++) {
-        char *src_path = ez_printf_alloc("%s/%s", runtime_dir, k_runtime_sources[i]);
-        ez_strvec_push(&owned, src_path);
-        ez_strvec_push(&cmd, src_path);
+    for (size_t i = 0; i < sources->count; i++) {
+        ez_strvec_push(cmd, sources->items[i]);
     }
 
-    ez_strvec_push(&cmd, "-o");
-    ez_strvec_push(&cmd, runner_bin);
-
-    if (opts->verbose) {
-        fprintf(stdout, "[self] compiling %s\n", opts->build_file);
-    }
-    int rc = ez_run_process(&cmd, opts->verbose, 0);
-
-    for (size_t i = 0; i < owned.count; i++) {
-        free((char *)owned.items[i]);
-    }
-    ez_strvec_free(&owned);
-    ez_strvec_free(&cmd);
-    return rc;
+    ez_strvec_push(cmd, "-o");
+    ez_strvec_push(cmd, runner_bin);
 }
 
 static int runner_has_task(const char *runner_bin, const char *name)
@@ -411,14 +470,48 @@ int main(int argc, char **argv)
 
     const char *runner_c = EZ_CACHE_DIR "/runner.c";
     const char *runner_bin = EZ_CACHE_DIR "/runner";
+    const char *runner_stamp = EZ_CACHE_DIR "/runner.cmd";
 
-    if (!runtime_is_fresh(runtime_dir, runner_c, runner_bin, build_abs)) {
-        if (ez_mkdir_p(EZ_CACHE_DIR) != 0 || write_runner_source(runner_c, build_abs) != 0 ||
-            compile_runner(runtime_dir, runner_c, runner_bin, &opts) != 0) {
+    EzStrVec rt_headers = {0};
+    EzStrVec rt_sources = {0};
+    EzStrVec rt_owned = {0};
+    if (collect_runtime_files(runtime_dir, &rt_headers, &rt_sources, &rt_owned) != 0) {
+        fprintf(stderr, "eazybuild: no runtime source files found in '%s'\n", runtime_dir);
+        ez_strvec_free(&rt_headers);
+        ez_strvec_free(&rt_sources);
+        free_owned_strings(&rt_owned);
+        free_cli_options(&opts);
+        return 1;
+    }
+
+    EzStrVec compile_cmd = {0};
+    build_runner_compile_cmd(runtime_dir, runner_c, runner_bin, &rt_sources, &compile_cmd,
+                             &rt_owned);
+
+    if (!runtime_is_fresh(runner_c, runner_bin, runner_stamp, build_abs, &rt_headers, &rt_sources,
+                          &compile_cmd)) {
+        int ok = ez_mkdir_p(EZ_CACHE_DIR) == 0 && write_runner_source(runner_c, build_abs) == 0;
+        if (ok && opts.verbose) {
+            fprintf(stdout, "[self] compiling %s\n", opts.build_file);
+        }
+        if (ok) {
+            ok = ez_run_process(&compile_cmd, opts.verbose, 0) == 0 &&
+                 ez_cmd_stamp_write(runner_stamp, &compile_cmd) == 0;
+        }
+        if (!ok) {
+            ez_strvec_free(&compile_cmd);
+            ez_strvec_free(&rt_headers);
+            ez_strvec_free(&rt_sources);
+            free_owned_strings(&rt_owned);
             free_cli_options(&opts);
             return 1;
         }
     }
+
+    ez_strvec_free(&compile_cmd);
+    ez_strvec_free(&rt_headers);
+    ez_strvec_free(&rt_sources);
+    free_owned_strings(&rt_owned);
 
     if (!opts.clean && !opts.list && opts.tasks.count == 1 &&
         strcmp(opts.tasks.items[0], "clean") == 0 && !runner_has_task(runner_bin, "clean")) {
