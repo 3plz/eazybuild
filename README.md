@@ -10,7 +10,7 @@ cc -std=c11 -O2 -Isrc src/cli/main.c src/core/util.c src/core/process.c -o eazyb
 ./eazybuild --release install && rm ./eazybuild
 ```
 
-To update later:
+After the first install, rebuild and reinstall from the repo directory:
 ```bash
 eazybuild --release install
 ```
