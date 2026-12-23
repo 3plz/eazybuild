@@ -90,6 +90,138 @@ int ez_stat_mtime(const char *path, time_t *out_mtime)
     return 1;
 }
 
+int ez_stat_mtime_ts(const char *path, EzTime *out_mtime)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return 0;
+    }
+    out_mtime->sec = st.st_mtime;
+#if defined(__APPLE__)
+    out_mtime->nsec = st.st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+    out_mtime->nsec = st.st_mtim.tv_nsec;
+#else
+    out_mtime->nsec = 0;
+#endif
+    return 1;
+}
+
+int ez_time_gt(EzTime a, EzTime b)
+{
+    if (a.sec != b.sec) {
+        return a.sec > b.sec;
+    }
+    return a.nsec > b.nsec;
+}
+
+char *ez_read_file(const char *path, size_t *out_size)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return NULL;
+    }
+
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = ez_xmalloc(cap);
+
+    while (1) {
+        if (len + 1 >= cap) {
+            cap *= 2;
+            buf = ez_xrealloc(buf, cap);
+        }
+        size_t n = fread(buf + len, 1, cap - len - 1, fp);
+        len += n;
+        if (n == 0) {
+            if (ferror(fp)) {
+                fclose(fp);
+                free(buf);
+                return NULL;
+            }
+            break;
+        }
+    }
+
+    fclose(fp);
+    buf[len] = '\0';
+    if (out_size) {
+        *out_size = len;
+    }
+    return buf;
+}
+
+int ez_write_file(const char *path, const void *data, size_t size)
+{
+    if (ez_mkdir_parent(path) != 0) {
+        return -1;
+    }
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        fprintf(stderr, "eazybuild: cannot write '%s': %s\n", path, strerror(errno));
+        return -1;
+    }
+
+    if (size > 0 && fwrite(data, 1, size, fp) != size) {
+        fprintf(stderr, "eazybuild: write failed '%s': %s\n", path, strerror(errno));
+        fclose(fp);
+        return -1;
+    }
+
+    if (fclose(fp) != 0) {
+        fprintf(stderr, "eazybuild: close failed '%s': %s\n", path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static char *serialize_cmd(const EzStrVec *cmd, size_t *out_size)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < cmd->count; i++) {
+        total += strlen(cmd->items[i]) + 1;
+    }
+
+    char *buf = ez_xmalloc(total ? total : 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < cmd->count; i++) {
+        size_t len = strlen(cmd->items[i]) + 1;
+        memcpy(buf + pos, cmd->items[i], len);
+        pos += len;
+    }
+
+    *out_size = total;
+    return buf;
+}
+
+int ez_cmd_stamp_matches(const char *stamp_path, const EzStrVec *cmd)
+{
+    size_t old_size = 0;
+    char *old_data = ez_read_file(stamp_path, &old_size);
+    if (!old_data) {
+        return 0;
+    }
+
+    size_t cur_size = 0;
+    char *cur_data = serialize_cmd(cmd, &cur_size);
+    int matches =
+        old_size == cur_size && (cur_size == 0 || memcmp(old_data, cur_data, cur_size) == 0);
+
+    free(cur_data);
+    free(old_data);
+    return matches;
+}
+
+int ez_cmd_stamp_write(const char *stamp_path, const EzStrVec *cmd)
+{
+    size_t size = 0;
+    char *data = serialize_cmd(cmd, &size);
+    int rc = ez_write_file(stamp_path, data, size);
+    free(data);
+    return rc;
+}
+
 int ez_mkdir_p(const char *path)
 {
     if (!path || path[0] == '\0') {

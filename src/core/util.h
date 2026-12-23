@@ -6,6 +6,11 @@
 #include <stddef.h>
 #include <time.h>
 
+typedef struct {
+    time_t sec;
+    long nsec;
+} EzTime;
+
 #if defined(__GNUC__) || defined(__clang__)
 #define EZ_PRINTF_LIKE(fmt_idx, first_arg) __attribute__((format(printf, fmt_idx, first_arg)))
 #else
@@ -22,6 +27,12 @@ void ez_strvec_free(EzStrVec *vec);
 
 int ez_file_exists(const char *path);
 int ez_stat_mtime(const char *path, time_t *out_mtime);
+int ez_stat_mtime_ts(const char *path, EzTime *out_mtime);
+int ez_time_gt(EzTime a, EzTime b);
+char *ez_read_file(const char *path, size_t *out_size);
+int ez_write_file(const char *path, const void *data, size_t size);
+int ez_cmd_stamp_matches(const char *stamp_path, const EzStrVec *cmd);
+int ez_cmd_stamp_write(const char *stamp_path, const EzStrVec *cmd);
 int ez_mkdir_p(const char *path);
 int ez_mkdir_parent(const char *file_path);
 int ez_is_safe_clean_path(const char *path);

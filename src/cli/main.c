@@ -17,13 +17,13 @@
 #define EZ_CACHE_DIR ".eazybuild"
 
 static const char *const k_runtime_headers[] = {
-    "eazybuild.h",     "core/util.h",    "core/process.h",
-    "build/sources.h", "build/compdb.h", "build/tasks.h",
+    "eazybuild.h",    "core/util.h",   "core/process.h",  "build/sources.h",
+    "build/compdb.h", "build/tasks.h", "build/depfile.h",
 };
 
 static const char *const k_runtime_sources[] = {
-    "build/engine.c",  "core/util.c",    "core/process.c",
-    "build/sources.c", "build/compdb.c", "build/tasks.c",
+    "build/engine.c", "core/util.c",   "core/process.c",  "build/sources.c",
+    "build/compdb.c", "build/tasks.c", "build/depfile.c",
 };
 
 typedef struct {
@@ -51,7 +51,10 @@ static void print_usage(const char *prog)
             "  -n, --dry-run       Print actions without executing them\n"
             "  -l, --list          List tasks defined in build script\n"
             "      --clean         Remove build output and %s cache\n"
-            "  -h, --help          Show this help message\n",
+            "  -h, --help          Show this help message\n"
+            "\n"
+            "Note:\n"
+            "  $CC (or cc) compiles build.c itself; COMPILER in build.c applies to targets.\n",
             prog, EZ_CACHE_DIR);
 }
 
@@ -86,46 +89,52 @@ static int try_runtime_dir(const char *candidate, char *out_dir, size_t out_size
 
 static int locate_runtime_dir(const char *argv0, char *out_dir, size_t out_size)
 {
-    if (try_runtime_dir("src", out_dir, out_size)) {
-        return 0;
-    }
-
     char exe_path[PATH_MAX];
+    int have_exe = 0;
     ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
     if (len > 0) {
         exe_path[len] = '\0';
-    } else if (!realpath(argv0, exe_path)) {
-        return -1;
+        have_exe = 1;
+    } else if (realpath(argv0, exe_path)) {
+        have_exe = 1;
     }
 
-    char *slash = strrchr(exe_path, '/');
-    if (!slash) {
-        return -1;
-    }
-    *slash = '\0';
+    if (have_exe) {
+        char *slash = strrchr(exe_path, '/');
+        if (slash) {
+            *slash = '\0';
 
-    if (try_runtime_dir(exe_path, out_dir, out_size)) {
+            char *share_dir = ez_printf_alloc("%s/../share/eazybuild", exe_path);
+            int found = try_runtime_dir(share_dir, out_dir, out_size);
+            free(share_dir);
+            if (found) {
+                return 0;
+            }
+
+            char *child_src = ez_printf_alloc("%s/src", exe_path);
+            found = try_runtime_dir(child_src, out_dir, out_size);
+            free(child_src);
+            if (found) {
+                return 0;
+            }
+
+            char *parent_src = ez_printf_alloc("%s/../src", exe_path);
+            found = try_runtime_dir(parent_src, out_dir, out_size);
+            free(parent_src);
+            if (found) {
+                return 0;
+            }
+
+            if (try_runtime_dir(exe_path, out_dir, out_size)) {
+                return 0;
+            }
+        }
+    }
+
+    if (try_runtime_dir("src", out_dir, out_size)) {
         return 0;
     }
-
-    char *child_src = ez_printf_alloc("%s/src", exe_path);
-    int found = try_runtime_dir(child_src, out_dir, out_size);
-    free(child_src);
-    if (found) {
-        return 0;
-    }
-
-    char *parent_src = ez_printf_alloc("%s/../src", exe_path);
-    found = try_runtime_dir(parent_src, out_dir, out_size);
-    free(parent_src);
-    if (found) {
-        return 0;
-    }
-
-    char *share_dir = ez_printf_alloc("%s/../share/eazybuild", exe_path);
-    found = try_runtime_dir(share_dir, out_dir, out_size);
-    free(share_dir);
-    return found ? 0 : -1;
+    return -1;
 }
 
 static int runner_matches_build_file(const char *runner_c, const char *build_abs)
