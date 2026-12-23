@@ -11,7 +11,7 @@
 #define PROJECT "eazybuild"
 #define VERSION "0.1.0"
 #define CSTAND c11
-#define COMPILER clang
+#define COMPILER cc
 #define OUT_DIR "build"
 #define COMPILE_COMMANDS 1
 
