@@ -8,7 +8,9 @@
 #include "core/util.h"
 #include "eazybuild.h"
 
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +18,23 @@
 #include <unistd.h>
 
 typedef struct {
+    const char *src;
+    const char *obj;
+    char *dep_path;
+    char *stamp_path;
+    char *label;
+    EzStrVec cmd;
+} EzCompileJob;
+
+typedef struct {
+    EzCompileJob *items;
+    size_t count;
+    size_t cap;
+} EzCompileJobVec;
+
+typedef struct {
     EzConfig cfg;
+    int jobs;
     char *cwd;
     EzCompDb compdb;
     EzStrVec owned_strings;
@@ -263,9 +281,84 @@ static int run_target_steps(const Target *t, StepKind kind)
     return 0;
 }
 
-static int compile_source(const Target *t, const char *src, const char *obj,
-                          const EzStrVec *all_flags, int has_out, EzTime out_mtime,
-                          int *need_relink)
+static int parse_jobs_count(const char *spec, int *out_jobs)
+{
+    if (!spec) {
+        *out_jobs = 1;
+        return 0;
+    }
+
+    const char *start = spec;
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+    size_t len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t')) {
+        len--;
+    }
+    if (len == 0) {
+        *out_jobs = 1;
+        return 0;
+    }
+    if (len == 5 && memcmp(start, "nproc", 5) == 0) {
+        *out_jobs = ez_cpu_count();
+        return 0;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        if (!isdigit((unsigned char)start[i])) {
+            fprintf(stderr,
+                    "eazybuild: invalid JOBSCOUNT '%s' (expected positive integer or nproc)\n",
+                    spec);
+            return -1;
+        }
+    }
+
+    char *num = ez_xmalloc(len + 1);
+    memcpy(num, start, len);
+    num[len] = '\0';
+    errno = 0;
+    char *end = NULL;
+    long val = strtol(num, &end, 10);
+    int ok = errno == 0 && end == num + len && val >= 1 && val <= INT_MAX;
+    free(num);
+    if (!ok) {
+        fprintf(stderr, "eazybuild: invalid JOBSCOUNT '%s' (expected positive integer or nproc)\n",
+                spec);
+        return -1;
+    }
+
+    *out_jobs = (int)val;
+    return 0;
+}
+
+static void compile_jobvec_push(EzCompileJobVec *vec, EzCompileJob job)
+{
+    if (vec->count == vec->cap) {
+        size_t next_cap = vec->cap ? vec->cap * 2 : 8;
+        vec->items = ez_xrealloc(vec->items, next_cap * sizeof(*vec->items));
+        vec->cap = next_cap;
+    }
+    vec->items[vec->count++] = job;
+}
+
+static void compile_jobvec_free(EzCompileJobVec *vec)
+{
+    for (size_t i = 0; i < vec->count; i++) {
+        free(vec->items[i].dep_path);
+        free(vec->items[i].stamp_path);
+        free(vec->items[i].label);
+        ez_strvec_free(&vec->items[i].cmd);
+    }
+    free(vec->items);
+    vec->items = NULL;
+    vec->count = 0;
+    vec->cap = 0;
+}
+
+static void prepare_compile_job(const Target *t, const char *src, const char *obj,
+                                const EzStrVec *all_flags, int has_out, EzTime out_mtime,
+                                EzCompileJobVec *jobs, int *need_relink)
 {
     EzStrVec cmd = {0};
     ez_strvec_push(&cmd, g_state.cfg.compiler);
@@ -314,30 +407,64 @@ static int compile_source(const Target *t, const char *src, const char *obj,
     int need_compile = !has_obj || (has_src && ez_time_gt(src_mtime, obj_mtime)) ||
                        !ez_cmd_stamp_matches(stamp_path, &cmd) ||
                        ez_depfile_is_stale(dep_path, obj_mtime);
-    int rc = 0;
 
     if (need_compile) {
-        if (!g_state.cfg.dry_run && ez_mkdir_parent(obj) != 0) {
-            rc = -1;
-        } else {
-            fprintf(stdout, "[cc] %s -> %s\n", src, obj);
-            if (ez_run_process(&cmd, g_state.cfg.verbose, g_state.cfg.dry_run) != 0) {
-                rc = -1;
-            } else {
-                if (!g_state.cfg.dry_run && ez_cmd_stamp_write(stamp_path, &cmd) != 0) {
-                    rc = -1;
-                }
-                *need_relink = 1;
-            }
-        }
-    } else if (has_out && ez_time_gt(obj_mtime, out_mtime)) {
-        *need_relink = 1;
+        EzCompileJob job = {
+            .src = src,
+            .obj = obj,
+            .dep_path = dep_path,
+            .stamp_path = stamp_path,
+            .label = ez_printf_alloc("[cc] %s -> %s", src, obj),
+            .cmd = cmd,
+        };
+        compile_jobvec_push(jobs, job);
+        return;
     }
 
+    if (has_out && ez_time_gt(obj_mtime, out_mtime)) {
+        *need_relink = 1;
+    }
     free(stamp_path);
     free(dep_path);
     ez_strvec_free(&cmd);
-    return rc;
+}
+
+static int run_compile_jobs(const EzCompileJobVec *jobs, int *need_relink)
+{
+    if (jobs->count == 0) {
+        return 0;
+    }
+
+    if (!g_state.cfg.dry_run) {
+        for (size_t i = 0; i < jobs->count; i++) {
+            if (ez_mkdir_parent(jobs->items[i].obj) != 0) {
+                return -1;
+            }
+        }
+    }
+
+    EzProcessJob *proc_jobs = ez_xmalloc(jobs->count * sizeof(*proc_jobs));
+    for (size_t i = 0; i < jobs->count; i++) {
+        proc_jobs[i].cmd = &jobs->items[i].cmd;
+        proc_jobs[i].label = jobs->items[i].label;
+        proc_jobs[i].ran = 0;
+        proc_jobs[i].exit_code = 0;
+    }
+
+    int rc = ez_run_processes(proc_jobs, jobs->count, g_state.jobs, g_state.cfg.verbose,
+                              g_state.cfg.dry_run);
+    for (size_t i = 0; i < jobs->count; i++) {
+        if (proc_jobs[i].ran && proc_jobs[i].exit_code == 0) {
+            if (!g_state.cfg.dry_run &&
+                ez_cmd_stamp_write(jobs->items[i].stamp_path, &jobs->items[i].cmd) != 0) {
+                rc = -1;
+            }
+            *need_relink = 1;
+        }
+    }
+
+    free(proc_jobs);
+    return rc == 0 ? 0 : -1;
 }
 
 static int deps_newer_than(Target *const *deps, size_t dep_count, EzTime out_mtime)
@@ -610,6 +737,8 @@ int build_target(Target *t)
     int need_relink = !has_out;
     int rc = 0;
 
+    EzCompileJobVec jobs = {0};
+
     for (size_t i = 0; i < sources.count; i++) {
         const char *src = sources.items[i];
         if (is_header_file(src)) {
@@ -617,16 +746,16 @@ int build_target(Target *t)
         }
         const char *obj = own_string(source_to_object_path(t, src));
         ez_strvec_push(&objs, obj);
-        if (compile_source(t, src, obj, &all_flags, has_out, out_mtime, &need_relink) != 0) {
-            rc = -1;
-            break;
-        }
+        prepare_compile_job(t, src, obj, &all_flags, has_out, out_mtime, &jobs, &need_relink);
     }
 
-    if (rc == 0 && objs.count == 0) {
+    if (objs.count == 0) {
         fprintf(stderr, "eazybuild: target '%s' matched no compilable source files\n", t->name);
         rc = -1;
+    } else if (run_compile_jobs(&jobs, &need_relink) != 0) {
+        rc = -1;
     }
+    compile_jobvec_free(&jobs);
 
     if (rc == 0) {
         Target **trans_deps = NULL;
@@ -670,6 +799,7 @@ void ez_init(const EzConfig *cfg)
 {
     memset(&g_state, 0, sizeof(g_state));
     g_state.cfg = *cfg;
+    g_state.jobs = 1;
     if (!g_state.cfg.compiler || g_state.cfg.compiler[0] == '\0') {
         g_state.cfg.compiler = "cc";
     }
@@ -754,6 +884,9 @@ int ez_run_main(void)
     }
     if (g_state.cfg.clean) {
         return clean_out_dir();
+    }
+    if (parse_jobs_count(g_state.cfg.jobs, &g_state.jobs) != 0) {
+        return -1;
     }
 
     if (g_state.requested_tasks.count == 0) {

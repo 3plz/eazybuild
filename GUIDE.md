@@ -62,6 +62,7 @@ All macros are optional:
 | `COMPILER` | `cc` | Bare token used to compile and link targets (no quotes) |
 | `OUT_DIR` | `"build"` | Output directory for binaries, objects, and `compile_commands.json` |
 | `COMPILE_COMMANDS` | `0` | Set to `1` to generate `<OUT_DIR>/compile_commands.json` |
+| `JOBSCOUNT` | `1` | Parallel compile jobs: positive integer or bare token `nproc` (no quotes) |
 
 `COMPILER` only applies to targets. `build.c` itself is compiled with `$CC` (or `cc`).
 
@@ -199,5 +200,5 @@ Task helpers:
 ## Current Notes
 
 - `EZ_TASK` uses `__attribute__((constructor))` (GCC/Clang).
-- Builds are sequential (no `-j` flag yet).
+- Compilation within each target runs in parallel when `JOBSCOUNT` is set to `> 1` or `nproc` (diagnostics are buffered per job when running multiple processes).
 - Targets POSIX systems (tested on Linux).

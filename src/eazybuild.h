@@ -99,6 +99,7 @@ typedef struct {
     const char *compiler;
     const char *out_dir;
     int compile_commands;
+    const char *jobs;
     BuildProfile profile;
     int verbose;
     int dry_run;

@@ -14,6 +14,7 @@
 #define COMPILER cc
 #define OUT_DIR "build"
 #define COMPILE_COMMANDS 1
+#define JOBSCOUNT nproc
 
 EZ_TASK_DESC(build, "Build eazybuild binary")
 {
