@@ -17,6 +17,14 @@
 #endif
 
 #define EZ_CACHE_DIR ".eazybuild"
+#define EZ_RUNNER_SRC EZ_CACHE_DIR "/runner.c"
+#define EZ_RUNNER_OBJ EZ_CACHE_DIR "/runner.o"
+#define EZ_RUNNER_DEP EZ_CACHE_DIR "/runner.d"
+#define EZ_RUNNER_SCRIPT EZ_CACHE_DIR "/runner-input.c"
+#define EZ_RUNNER_API EZ_CACHE_DIR "/runner-api.h"
+#define EZ_RUNNER_BIN EZ_CACHE_DIR "/runner"
+#define EZ_RUNNER_NEW EZ_CACHE_DIR "/runner.new"
+#define EZ_RUNNER_STAMP EZ_CACHE_DIR "/runner.cmd"
 
 typedef struct {
     const char *build_file;
@@ -221,51 +229,74 @@ static int locate_runtime_dir(const char *argv0, char *out_dir, size_t out_size)
     return -1;
 }
 
-static int runner_matches_build_file(const char *runner_c, const char *build_abs)
+static const char runner_source[] =
+    "int main(int argc, char **argv)\n"
+    "{\n"
+    "    EzConfig cfg = {\n"
+    "#ifdef PROJECT\n"
+    "        .project = PROJECT,\n"
+    "#else\n"
+    "        .project = \"app\",\n"
+    "#endif\n"
+    "#ifdef VERSION\n"
+    "        .version = VERSION,\n"
+    "#else\n"
+    "        .version = \"0.1.0\",\n"
+    "#endif\n"
+    "#ifdef CSTAND\n"
+    "        .c_standard = EZ_STR(CSTAND),\n"
+    "#else\n"
+    "        .c_standard = \"c11\",\n"
+    "#endif\n"
+    "#ifdef COMPILER\n"
+    "        .compiler = EZ_STR(COMPILER),\n"
+    "#else\n"
+    "        .compiler = \"cc\",\n"
+    "#endif\n"
+    "#ifdef OUT_DIR\n"
+    "        .out_dir = OUT_DIR,\n"
+    "#else\n"
+    "        .out_dir = \"build\",\n"
+    "#endif\n"
+    "#ifdef COMPILE_COMMANDS\n"
+    "        .compile_commands = (COMPILE_COMMANDS) != 0,\n"
+    "#else\n"
+    "        .compile_commands = 0,\n"
+    "#endif\n"
+    "#ifdef JOBSCOUNT\n"
+    "        .jobs = EZ_STR(JOBSCOUNT),\n"
+    "#else\n"
+    "        .jobs = \"1\",\n"
+    "#endif\n"
+    "        .profile = PROFILE_DEBUG,\n"
+    "    };\n"
+    "    ez_init(&cfg);\n"
+    "    if (ez_apply_cli(argc, argv) != 0) {\n"
+    "        ez_finish();\n"
+    "        return 1;\n"
+    "    }\n"
+    "    int rc = ez_run_main();\n"
+    "    int finish_rc = ez_finish();\n"
+    "    return rc == 0 && finish_rc == 0 ? 0 : 1;\n"
+    "}\n";
+
+static int runtime_is_fresh(const EzStrVec *headers, const EzStrVec *sources, const EzStrVec *stamp)
 {
-    FILE *fp = fopen(runner_c, "r");
-    if (!fp) {
-        return 0;
-    }
-
-    char expected[PATH_MAX * 2 + 16];
-    const char *prefix = "#include \"";
-    size_t pos = strlen(prefix);
-    memcpy(expected, prefix, pos);
-    for (const char *p = build_abs; *p != '\0' && pos + 3 < sizeof(expected); p++) {
-        if (*p == '\\' || *p == '"') {
-            expected[pos++] = '\\';
-        }
-        expected[pos++] = *p;
-    }
-    expected[pos++] = '"';
-    expected[pos++] = '\n';
-    expected[pos] = '\0';
-
-    char line[PATH_MAX * 2 + 16];
-    int matches = 0;
-    if (fgets(line, (int)sizeof(line), fp) && fgets(line, (int)sizeof(line), fp)) {
-        matches = strcmp(line, expected) == 0;
-    }
-    fclose(fp);
-    return matches;
-}
-
-static int runtime_is_fresh(const char *runner_c, const char *runner_bin, const char *runner_stamp,
-                            const char *build_abs, const EzStrVec *headers, const EzStrVec *sources,
-                            const EzStrVec *compile_cmd)
-{
-    if (!runner_matches_build_file(runner_c, build_abs)) {
-        return 0;
-    }
-    if (!ez_cmd_stamp_matches(runner_stamp, compile_cmd)) {
+    size_t size = 0;
+    char *source = ez_read_file(EZ_RUNNER_SRC, &size);
+    int matches = source && size == sizeof(runner_source) - 1 &&
+                  memcmp(source, runner_source, size) == 0;
+    free(source);
+    if (!matches || !ez_cmd_stamp_matches(EZ_RUNNER_STAMP, stamp)) {
         return 0;
     }
 
     EzTime bin_mtime = {0};
-    EzTime build_mtime = {0};
-    if (!ez_stat_mtime_ts(runner_bin, &bin_mtime) || !ez_stat_mtime_ts(build_abs, &build_mtime) ||
-        ez_time_gt(build_mtime, bin_mtime)) {
+    EzTime obj_mtime = {0};
+    if (!ez_stat_mtime_ts(EZ_RUNNER_BIN, &bin_mtime) ||
+        !ez_stat_mtime_ts(EZ_RUNNER_OBJ, &obj_mtime) ||
+        ez_time_gt(obj_mtime, bin_mtime) ||
+        ez_depfile_needs_rebuild(EZ_RUNNER_DEP, obj_mtime)) {
         return 0;
     }
 
@@ -282,85 +313,20 @@ static int runtime_is_fresh(const char *runner_c, const char *runner_bin, const 
             return 0;
         }
     }
-
     return 1;
 }
 
-static int write_runner_source(const char *runner_c, const char *build_abs)
+static int write_runner_alias(const char *alias, const char *path)
 {
-    FILE *fp = fopen(runner_c, "w");
-    if (!fp) {
-        fprintf(stderr, "eazybuild: cannot write '%s': %s\n", runner_c, strerror(errno));
-        return -1;
+    if ((unlink(alias) == 0 || errno == ENOENT) && symlink(path, alias) == 0) {
+        return 0;
     }
-
-    fprintf(fp, "#include \"eazybuild.h\"\n");
-    fprintf(fp, "#include \"");
-    for (const char *p = build_abs; *p != '\0'; p++) {
-        if (*p == '\\' || *p == '"') {
-            fputc('\\', fp);
-        }
-        fputc(*p, fp);
-    }
-    fprintf(fp, "\"\n\n");
-
-    fprintf(fp, "int main(int argc, char **argv)\n"
-                "{\n"
-                "    EzConfig cfg = {\n"
-                "#ifdef PROJECT\n"
-                "        .project = PROJECT,\n"
-                "#else\n"
-                "        .project = \"app\",\n"
-                "#endif\n"
-                "#ifdef VERSION\n"
-                "        .version = VERSION,\n"
-                "#else\n"
-                "        .version = \"0.1.0\",\n"
-                "#endif\n"
-                "#ifdef CSTAND\n"
-                "        .c_standard = EZ_STR(CSTAND),\n"
-                "#else\n"
-                "        .c_standard = \"c11\",\n"
-                "#endif\n"
-                "#ifdef COMPILER\n"
-                "        .compiler = EZ_STR(COMPILER),\n"
-                "#else\n"
-                "        .compiler = \"cc\",\n"
-                "#endif\n"
-                "#ifdef OUT_DIR\n"
-                "        .out_dir = OUT_DIR,\n"
-                "#else\n"
-                "        .out_dir = \"build\",\n"
-                "#endif\n"
-                "#ifdef COMPILE_COMMANDS\n"
-                "        .compile_commands = (COMPILE_COMMANDS) != 0,\n"
-                "#else\n"
-                "        .compile_commands = 0,\n"
-                "#endif\n"
-                "#ifdef JOBSCOUNT\n"
-                "        .jobs = EZ_STR(JOBSCOUNT),\n"
-                "#else\n"
-                "        .jobs = \"1\",\n"
-                "#endif\n"
-                "        .profile = PROFILE_DEBUG,\n"
-                "    };\n"
-                "    ez_init(&cfg);\n"
-                "    if (ez_apply_cli(argc, argv) != 0) {\n"
-                "        ez_finish();\n"
-                "        return 1;\n"
-                "    }\n"
-                "    int rc = ez_run_main();\n"
-                "    int finish_rc = ez_finish();\n"
-                "    return rc == 0 && finish_rc == 0 ? 0 : 1;\n"
-                "}\n");
-
-    fclose(fp);
-    return 0;
+    fprintf(stderr, "eazybuild: cannot link '%s' to '%s': %s\n", alias, path, strerror(errno));
+    return -1;
 }
 
-static void build_runner_compile_cmd(const char *runtime_dir, const char *runner_c,
-                                     const char *runner_bin, const EzStrVec *sources, EzStrVec *cmd,
-                                     EzStrVec *owned)
+static int refresh_runner(const CliOptions *opts, const char *runtime_dir, const char *build_abs,
+                          const EzStrVec *headers, const EzStrVec *sources)
 {
     const char *cc = getenv("CC");
     if (!cc || cc[0] == '\0') {
@@ -368,21 +334,86 @@ static void build_runner_compile_cmd(const char *runtime_dir, const char *runner
     }
 
     char *include_flag = ez_printf_alloc("-I%s", runtime_dir);
-    ez_strvec_push(owned, include_flag);
-
-    ez_strvec_push(cmd, cc);
-    ez_strvec_push(cmd, "-std=c11");
-    ez_strvec_push(cmd, "-Wall");
-    ez_strvec_push(cmd, "-Wextra");
-    ez_strvec_push(cmd, include_flag);
-    ez_strvec_push(cmd, runner_c);
-
+    char *public_header = ez_printf_alloc("%s/eazybuild.h", runtime_dir);
+    /* Some compilers expand -include into a quoted preprocessor directive. */
+    int alias_header = strpbrk(public_header, "\"\\\r\n") != NULL;
+    int alias_script = strpbrk(build_abs, "\"\\\r\n") != NULL;
+    const char *common[] = {cc, "-std=c11", "-Wall", "-Wextra", include_flag};
+    const char *compile_args[] = {
+        "-include", alias_header ? EZ_RUNNER_API : public_header,
+        "-include", alias_script ? EZ_RUNNER_SCRIPT : build_abs, "-MMD", "-MF", EZ_RUNNER_DEP,
+        "-MT", "eazybuild", "-c", EZ_RUNNER_SRC, "-o", EZ_RUNNER_OBJ,
+    };
+    EzStrVec compile = {0};
+    EzStrVec link = {0};
+    EzStrVec stamp = {0};
+    char *script_quote_dir = NULL;
+    char *script_file_map = NULL;
+    char *script_relative_file_map = NULL;
+    for (size_t i = 0; i < sizeof(common) / sizeof(*common); i++) {
+        ez_strvec_push(&compile, common[i]);
+        ez_strvec_push(&link, common[i]);
+    }
+    for (size_t i = 0; i < sizeof(compile_args) / sizeof(*compile_args); i++) {
+        ez_strvec_push(&compile, compile_args[i]);
+    }
+    if (alias_script) {
+        const char *slash = strrchr(build_abs, '/');
+        int dir_len = slash == build_abs ? 1 : (int)(slash - build_abs);
+        script_quote_dir = ez_printf_alloc("-iquote%.*s", dir_len, build_abs);
+        script_file_map = ez_printf_alloc("-fmacro-prefix-map=" EZ_RUNNER_SCRIPT "=%s", build_abs);
+        script_relative_file_map =
+            ez_printf_alloc("-fmacro-prefix-map=./" EZ_RUNNER_SCRIPT "=%s", build_abs);
+        ez_strvec_push(&compile, script_quote_dir);
+        ez_strvec_push(&compile, script_file_map);
+        ez_strvec_push(&compile, script_relative_file_map);
+    }
+    ez_strvec_push(&link, EZ_RUNNER_OBJ);
     for (size_t i = 0; i < sources->count; i++) {
-        ez_strvec_push(cmd, sources->items[i]);
+        ez_strvec_push(&link, sources->items[i]);
+    }
+    ez_strvec_push(&link, "-o");
+    ez_strvec_push(&link, EZ_RUNNER_NEW);
+
+    for (size_t i = 0; i < compile.count; i++) {
+        ez_strvec_push(&stamp, compile.items[i]);
+    }
+    for (size_t i = 0; i < link.count; i++) {
+        ez_strvec_push(&stamp, link.items[i]);
     }
 
-    ez_strvec_push(cmd, "-o");
-    ez_strvec_push(cmd, runner_bin);
+    int rc = 0;
+    if (!runtime_is_fresh(headers, sources, &stamp)) {
+        if (opts->verbose) {
+            fprintf(stdout, "[self] compiling %s\n", opts->build_file);
+        }
+        if (unlink(EZ_RUNNER_STAMP) != 0 && errno != ENOENT) {
+            fprintf(stderr, "eazybuild: cannot invalidate '%s': %s\n", EZ_RUNNER_STAMP,
+                    strerror(errno));
+            rc = -1;
+        } else if (ez_mkdir_p(EZ_CACHE_DIR) != 0 ||
+            (alias_header && write_runner_alias(EZ_RUNNER_API, public_header) != 0) ||
+            (alias_script && write_runner_alias(EZ_RUNNER_SCRIPT, build_abs) != 0) ||
+            ez_write_file(EZ_RUNNER_SRC, runner_source, sizeof(runner_source) - 1) != 0 ||
+            ez_run_process(&compile, opts->verbose, 0) != 0 ||
+            ez_run_process(&link, opts->verbose, 0) != 0) {
+            rc = -1;
+        } else if (rename(EZ_RUNNER_NEW, EZ_RUNNER_BIN) != 0) {
+            fprintf(stderr, "eazybuild: cannot replace '%s': %s\n", EZ_RUNNER_BIN, strerror(errno));
+            rc = -1;
+        } else {
+            rc = ez_cmd_stamp_write(EZ_RUNNER_STAMP, &stamp);
+        }
+    }
+    ez_strvec_free(&stamp);
+    ez_strvec_free(&link);
+    ez_strvec_free(&compile);
+    free(script_relative_file_map);
+    free(script_file_map);
+    free(script_quote_dir);
+    free(public_header);
+    free(include_flag);
+    return rc;
 }
 
 static int runner_has_task(const char *runner_bin, const char *name)
@@ -482,26 +513,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    const char *runner_c = EZ_CACHE_DIR "/runner.c";
-    const char *runner_bin = EZ_CACHE_DIR "/runner";
-    const char *runner_stamp = EZ_CACHE_DIR "/runner.cmd";
-
-    EzStrVec rt_headers = {0};
-    EzStrVec rt_sources = {0};
-    EzStrVec rt_owned = {0};
-    if (collect_runtime_files(runtime_dir, &rt_headers, &rt_sources, &rt_owned) != 0) {
-        fprintf(stderr, "eazybuild: no runtime source files found in '%s'\n", runtime_dir);
-        ez_strvec_free(&rt_headers);
-        ez_strvec_free(&rt_sources);
-        free_owned_strings(&rt_owned);
-        free_cli_options(&opts);
-        return 1;
-    }
-
-    EzStrVec compile_cmd = {0};
-    build_runner_compile_cmd(runtime_dir, runner_c, runner_bin, &rt_sources, &compile_cmd,
-                             &rt_owned);
-
     if (opts.rebuild && !opts.clean && !opts.list) {
         struct stat st;
         if (stat(EZ_CACHE_DIR, &st) == 0) {
@@ -509,43 +520,31 @@ int main(int argc, char **argv)
                 fprintf(stdout, "[clean] %s\n", EZ_CACHE_DIR);
             }
             if (!opts.dry_run && ez_remove_tree(EZ_CACHE_DIR) != 0) {
-                ez_strvec_free(&compile_cmd);
-                ez_strvec_free(&rt_headers);
-                ez_strvec_free(&rt_sources);
-                free_owned_strings(&rt_owned);
                 free_cli_options(&opts);
                 return 1;
             }
         }
     }
 
-    if (!runtime_is_fresh(runner_c, runner_bin, runner_stamp, build_abs, &rt_headers, &rt_sources,
-                          &compile_cmd)) {
-        int ok = ez_mkdir_p(EZ_CACHE_DIR) == 0 && write_runner_source(runner_c, build_abs) == 0;
-        if (ok && opts.verbose) {
-            fprintf(stdout, "[self] compiling %s\n", opts.build_file);
-        }
-        if (ok) {
-            ok = ez_run_process(&compile_cmd, opts.verbose, 0) == 0 &&
-                 ez_cmd_stamp_write(runner_stamp, &compile_cmd) == 0;
-        }
-        if (!ok) {
-            ez_strvec_free(&compile_cmd);
-            ez_strvec_free(&rt_headers);
-            ez_strvec_free(&rt_sources);
-            free_owned_strings(&rt_owned);
-            free_cli_options(&opts);
-            return 1;
-        }
+    EzStrVec rt_headers = {0};
+    EzStrVec rt_sources = {0};
+    EzStrVec rt_owned = {0};
+    int ready = 0;
+    if (collect_runtime_files(runtime_dir, &rt_headers, &rt_sources, &rt_owned) != 0) {
+        fprintf(stderr, "eazybuild: no runtime source files found in '%s'\n", runtime_dir);
+    } else {
+        ready = refresh_runner(&opts, runtime_dir, build_abs, &rt_headers, &rt_sources) == 0;
     }
-
-    ez_strvec_free(&compile_cmd);
     ez_strvec_free(&rt_headers);
     ez_strvec_free(&rt_sources);
     free_owned_strings(&rt_owned);
+    if (!ready) {
+        free_cli_options(&opts);
+        return 1;
+    }
 
     if (!opts.clean && !opts.list && !opts.rebuild && opts.tasks.count == 1 &&
-        strcmp(opts.tasks.items[0], "clean") == 0 && !runner_has_task(runner_bin, "clean")) {
+        strcmp(opts.tasks.items[0], "clean") == 0 && !runner_has_task(EZ_RUNNER_BIN, "clean")) {
         opts.clean = 1;
         opts.tasks.count = 0;
     }
@@ -555,7 +554,7 @@ int main(int argc, char **argv)
     char *profile_arg = ez_printf_alloc("--profile=%s", opts.profile);
     ez_strvec_push(&owned, profile_arg);
 
-    ez_strvec_push(&runner_cmd, runner_bin);
+    ez_strvec_push(&runner_cmd, EZ_RUNNER_BIN);
     ez_strvec_push(&runner_cmd, profile_arg);
     if (opts.verbose) {
         ez_strvec_push(&runner_cmd, "--verbose");
