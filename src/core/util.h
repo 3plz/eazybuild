@@ -3,13 +3,21 @@
 
 #include "eazybuild.h"
 
+#include <dirent.h>
 #include <stddef.h>
+#include <sys/types.h>
 #include <time.h>
 
 typedef struct {
     time_t sec;
     long nsec;
 } EzTime;
+
+typedef struct EzDirAncestor {
+    dev_t device;
+    ino_t inode;
+    const struct EzDirAncestor *parent;
+} EzDirAncestor;
 
 #if defined(__GNUC__) || defined(__clang__)
 #define EZ_PRINTF_LIKE(fmt_idx, first_arg) __attribute__((format(printf, fmt_idx, first_arg)))
@@ -35,6 +43,7 @@ int ez_cmd_stamp_matches(const char *stamp_path, const EzStrVec *cmd);
 int ez_cmd_stamp_write(const char *stamp_path, const EzStrVec *cmd);
 int ez_mkdir_p(const char *path);
 int ez_mkdir_parent(const char *file_path);
+DIR *ez_open_dir(const char *path, const EzDirAncestor *parent, EzDirAncestor *current);
 int ez_is_safe_clean_path(const char *path);
 int ez_remove_tree(const char *path);
 

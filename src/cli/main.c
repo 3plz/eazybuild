@@ -83,9 +83,10 @@ static int is_dir(const char *path)
 }
 
 static void collect_runtime_dir_walk(const char *dir_path, EzStrVec *headers, EzStrVec *sources,
-                                     EzStrVec *owned)
+                                     EzStrVec *owned, const EzDirAncestor *parent)
 {
-    DIR *dir = opendir(dir_path);
+    EzDirAncestor current;
+    DIR *dir = ez_open_dir(dir_path, parent, &current);
     if (!dir) {
         return;
     }
@@ -100,7 +101,7 @@ static void collect_runtime_dir_walk(const char *dir_path, EzStrVec *headers, Ez
         struct stat st;
         if (stat(full_path, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
-                collect_runtime_dir_walk(full_path, headers, sources, owned);
+                collect_runtime_dir_walk(full_path, headers, sources, owned, &current);
                 free(full_path);
             } else if (S_ISREG(st.st_mode) && ends_with(entry->d_name, ".h")) {
                 ez_strvec_push(owned, full_path);
@@ -128,8 +129,8 @@ static int collect_runtime_files(const char *runtime_dir, EzStrVec *headers, EzS
 
     char *core_dir = ez_printf_alloc("%s/core", runtime_dir);
     char *build_dir = ez_printf_alloc("%s/build", runtime_dir);
-    collect_runtime_dir_walk(core_dir, headers, sources, owned);
-    collect_runtime_dir_walk(build_dir, headers, sources, owned);
+    collect_runtime_dir_walk(core_dir, headers, sources, owned, NULL);
+    collect_runtime_dir_walk(build_dir, headers, sources, owned, NULL);
     free(build_dir);
     free(core_dir);
 

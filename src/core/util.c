@@ -273,6 +273,28 @@ int ez_mkdir_parent(const char *file_path)
     return rc;
 }
 
+DIR *ez_open_dir(const char *path, const EzDirAncestor *parent, EzDirAncestor *current)
+{
+    DIR *dir = opendir(path);
+    if (!dir) {
+        return NULL;
+    }
+
+    struct stat st;
+    if (fstat(dirfd(dir), &st) != 0) {
+        closedir(dir);
+        return NULL;
+    }
+    for (const EzDirAncestor *ancestor = parent; ancestor; ancestor = ancestor->parent) {
+        if (ancestor->device == st.st_dev && ancestor->inode == st.st_ino) {
+            closedir(dir);
+            return NULL;
+        }
+    }
+    *current = (EzDirAncestor){.device = st.st_dev, .inode = st.st_ino, .parent = parent};
+    return dir;
+}
+
 int ez_is_safe_clean_path(const char *path)
 {
     if (!path || path[0] == '\0') {

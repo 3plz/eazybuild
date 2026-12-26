@@ -18,12 +18,13 @@ static const char *own_copy(EzStrVec *owned, char *s)
 }
 
 static void glob_recursive_walk(const char *root, const char *rel_prefix, const char *file_pat,
-                                EzStrVec *out, EzStrVec *owned)
+                                EzStrVec *out, EzStrVec *owned, const EzDirAncestor *parent)
 {
     char *dir_path = rel_prefix[0] ? ez_printf_alloc("%s/%s", root, rel_prefix) : NULL;
     const char *open_path = dir_path ? dir_path : root;
 
-    DIR *dir = opendir(open_path);
+    EzDirAncestor current;
+    DIR *dir = ez_open_dir(open_path, parent, &current);
     if (!dir) {
         free(dir_path);
         return;
@@ -43,7 +44,7 @@ static void glob_recursive_walk(const char *root, const char *rel_prefix, const 
         struct stat st;
         if (stat(full_path, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
-                glob_recursive_walk(root, next_rel, file_pat, out, owned);
+                glob_recursive_walk(root, next_rel, file_pat, out, owned, &current);
             } else if (S_ISREG(st.st_mode)) {
                 if (fnmatch(file_pat, entry->d_name, 0) == 0 ||
                     fnmatch(file_pat, next_rel, FNM_PATHNAME) == 0) {
@@ -92,12 +93,13 @@ static int matches_any_extension(const char *name, EzList extensions)
 }
 
 static void all_in_recursive_walk(const char *root, const char *rel_prefix, EzList extensions,
-                                  EzStrVec *out, EzStrVec *owned)
+                                  EzStrVec *out, EzStrVec *owned, const EzDirAncestor *parent)
 {
     char *dir_path = rel_prefix[0] ? ez_printf_alloc("%s/%s", root, rel_prefix) : NULL;
     const char *open_path = dir_path ? dir_path : root;
 
-    DIR *dir = opendir(open_path);
+    EzDirAncestor current;
+    DIR *dir = ez_open_dir(open_path, parent, &current);
     if (!dir) {
         free(dir_path);
         return;
@@ -123,7 +125,7 @@ static void all_in_recursive_walk(const char *root, const char *rel_prefix, EzLi
         struct stat st;
         if (stat(full_path, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
-                all_in_recursive_walk(root, next_rel, extensions, out, owned);
+                all_in_recursive_walk(root, next_rel, extensions, out, owned, &current);
             } else if (S_ISREG(st.st_mode) && matches_any_extension(entry->d_name, extensions)) {
                 ez_strvec_push(out, own_copy(owned, ez_strdup(full_path)));
             }
@@ -153,7 +155,7 @@ int ez_collect_all_in(const char *dir, EzList extensions, EzStrVec *out, EzStrVe
     root[len] = '\0';
 
     size_t before = out->count;
-    all_in_recursive_walk(root, "", extensions, out, owned_strings);
+    all_in_recursive_walk(root, "", extensions, out, owned_strings, NULL);
     free(root);
 
     if (out->count > before) {
@@ -183,7 +185,7 @@ int ez_expand_source_pattern(const char *pattern, EzStrVec *out, EzStrVec *owned
 
         const char *file_pat = starstar + 3;
         size_t before = out->count;
-        glob_recursive_walk(root, "", file_pat, out, owned_strings);
+        glob_recursive_walk(root, "", file_pat, out, owned_strings, NULL);
         free(root);
 
         if (out->count > before) {
