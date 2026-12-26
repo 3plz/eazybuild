@@ -758,9 +758,13 @@ int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose
         }
 
         size_t nfds = 0;
+        int waiting_for_exit = 0;
         for (size_t s = 0; s < limit; s++) {
             if (!slots[s].in_use) {
                 continue;
+            }
+            if (slots[s].stdout_fd < 0 && slots[s].stderr_fd < 0) {
+                waiting_for_exit = 1;
             }
             if (slots[s].stdout_fd >= 0) {
                 pfds[nfds].fd = slots[s].stdout_fd;
@@ -780,8 +784,8 @@ int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose
             }
         }
 
-        if (nfds > 0) {
-            int prc = poll(pfds, (nfds_t)nfds, ui.enabled ? 50 : -1);
+        if (nfds > 0 || waiting_for_exit) {
+            int prc = poll(pfds, (nfds_t)nfds, ui.enabled || waiting_for_exit ? 50 : -1);
             if (prc < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -810,10 +814,15 @@ int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose
                 continue;
             }
             int status = 0;
-            int exit_code = 1;
-            if (wait_for_child(slots[s].pid, &status) == 0) {
-                exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            pid_t pid = waitpid(slots[s].pid, &status, WNOHANG);
+            if (pid == 0 || (pid < 0 && errno == EINTR)) {
+                continue;
             }
+            if (pid < 0) {
+                tui_clear(&ui);
+                fprintf(stderr, "eazybuild: waitpid failed: %s\n", strerror(errno));
+            }
+            int exit_code = pid > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
             jobs[slots[s].job_idx].exit_code = exit_code;
             if (ui.enabled && (slots[s].out_len > 0 || slots[s].err_len > 0)) {
                 tui_clear(&ui);
