@@ -111,39 +111,27 @@ static const char *profile_name(BuildProfile profile)
     return profile == PROFILE_RELEASE ? "release" : "debug";
 }
 
-static char *mangle_path(const char *path, int strip_ext)
+static char *mangle_path(const char *path)
 {
-    const char *s = path;
-    if (strncmp(s, "./", 2) == 0) {
-        s += 2;
-    }
-
-    size_t len = strlen(s);
-    char *mangled = ez_xmalloc(len * 2 + 4);
+    size_t len = strlen(path);
+    char *mangled = ez_xmalloc(len * 2 + 1);
     size_t j = 0;
     for (size_t i = 0; i < len; i++) {
-        char c = s[i];
-        if (c == '/' || c == '\\') {
+        char c = path[i];
+        if (c == '_' || c == '/' || c == '\\') {
             mangled[j++] = '_';
-            mangled[j++] = '_';
+            mangled[j++] = c == '/' ? 's' : c == '\\' ? 'b' : '_';
         } else {
             mangled[j++] = c;
         }
     }
     mangled[j] = '\0';
-
-    if (strip_ext) {
-        char *dot = strrchr(mangled, '.');
-        if (dot && dot > mangled) {
-            *dot = '\0';
-        }
-    }
     return mangled;
 }
 
 static char *source_to_object_path(const Target *t, const char *src)
 {
-    char *mangled = mangle_path(src, 1);
+    char *mangled = mangle_path(src);
     char *obj = ez_printf_alloc("%s/obj/%s/%s/%s.o", g_state.cfg.out_dir,
                                 profile_name(g_state.cfg.profile), t->name, mangled);
     free(mangled);
@@ -152,7 +140,7 @@ static char *source_to_object_path(const Target *t, const char *src)
 
 static char *output_to_link_stamp_path(const char *out_path)
 {
-    char *mangled = mangle_path(out_path, 0);
+    char *mangled = mangle_path(out_path);
     char *stamp = ez_printf_alloc("%s/obj/.links/%s.cmd", g_state.cfg.out_dir, mangled);
     free(mangled);
     return stamp;
@@ -224,6 +212,33 @@ static void push_unique_lib(EzStrVec *libs, const char *lib)
         }
     }
     ez_strvec_push(libs, lib);
+}
+
+static const char *skip_current_dir(const char *path)
+{
+    while (strncmp(path, "./", 2) == 0) {
+        path += 2;
+        while (*path == '/') {
+            path++;
+        }
+    }
+    return path;
+}
+
+static void discard_duplicate_sources(EzStrVec *sources)
+{
+    size_t unique = 0;
+    for (size_t i = 0; i < sources->count; i++) {
+        const char *path = skip_current_dir(sources->items[i]);
+        size_t j = 0;
+        while (j < unique && strcmp(path, skip_current_dir(sources->items[j])) != 0) {
+            j++;
+        }
+        if (j == unique) {
+            sources->items[unique++] = sources->items[i];
+        }
+    }
+    sources->count = unique;
 }
 
 static const char *resolve_output_path(Target *t)
@@ -729,6 +744,7 @@ int build_target(Target *t)
         ez_strvec_free(&sources);
         return -1;
     }
+    discard_duplicate_sources(&sources);
 
     EzStrVec all_flags = {0};
     EzStrVec objs = {0};
