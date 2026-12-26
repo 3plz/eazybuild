@@ -1,7 +1,6 @@
 #define _XOPEN_SOURCE 700
 
 #include "build/compdb.h"
-#include "build/depfile.h"
 #include "build/sources.h"
 #include "build/tasks.h"
 #include "core/process.h"
@@ -414,6 +413,8 @@ static void prepare_compile_job(const Target *t, const char *src, const char *ob
     ez_strvec_push(&cmd, "-MP");
     ez_strvec_push(&cmd, "-MF");
     ez_strvec_push(&cmd, dep_path);
+    ez_strvec_push(&cmd, "-MT");
+    ez_strvec_push(&cmd, "eazybuild");
 
     EzTime src_mtime = {0};
     EzTime obj_mtime = {0};
@@ -422,7 +423,7 @@ static void prepare_compile_job(const Target *t, const char *src, const char *ob
     int need_compile = g_state.cfg.rebuild || !has_obj ||
                        (has_src && ez_time_gt(src_mtime, obj_mtime)) ||
                        !ez_cmd_stamp_matches(stamp_path, &cmd) ||
-                       ez_depfile_is_stale(dep_path, obj_mtime);
+                       ez_depfile_needs_rebuild(dep_path, obj_mtime);
 
     if (need_compile) {
         EzCompileJob job = {

@@ -152,6 +152,97 @@ char *ez_read_file(const char *path, size_t *out_size)
     return buf;
 }
 
+static int is_rule_space(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r';
+}
+
+static const char *skip_rule_space(const char *p, const char *end)
+{
+    while (p < end) {
+        if (is_rule_space(*p)) {
+            p++;
+        } else if (*p == '\\' && end - p >= 2 && p[1] == '\n') {
+            p += 2;
+        } else if (*p == '\\' && end - p >= 3 && p[1] == '\r' && p[2] == '\n') {
+            p += 3;
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
+static const char *read_rule_path(const char *p, const char *end, char *path)
+{
+    while (p < end && *p != '\n' && !is_rule_space(*p)) {
+        if (*p == '\\') {
+            const char *start = p;
+            do {
+                p++;
+            } while (p < end && *p == '\\');
+            size_t count = (size_t)(p - start);
+            if (p < end && (*p == ' ' || *p == '\t') && count % 2 != 0) {
+                memset(path, '\\', count / 2);
+                path += count / 2;
+                *path++ = *p++;
+            } else if (p < end && *p == '#') {
+                memset(path, '\\', count - 1);
+                path += count - 1;
+                *path++ = *p++;
+            } else {
+                memset(path, '\\', count);
+                path += count;
+            }
+        } else {
+            if (*p == '$' && end - p >= 2 && p[1] == '$') {
+                p++;
+            }
+            *path++ = *p++;
+        }
+    }
+    *path = '\0';
+    return p;
+}
+
+int ez_depfile_needs_rebuild(const char *dep_path, EzTime output_mtime)
+{
+    size_t size = 0;
+    char *data = ez_read_file(dep_path, &size);
+    if (!data) {
+        return 1;
+    }
+
+    const char *end = data + size;
+    const char *p = data;
+    while (p < end && *p != '\n') {
+        if (*p == ':' && (p + 1 == end || p[1] == '\n' || is_rule_space(p[1]))) {
+            break;
+        }
+        p++;
+    }
+    if (p == end || *p != ':') {
+        free(data);
+        return 1;
+    }
+
+    char *path = ez_xmalloc(size + 1);
+    int stale = 1;
+    p = skip_rule_space(p + 1, end);
+    while (p < end && *p != '\n') {
+        p = read_rule_path(p, end, path);
+        EzTime mtime = {0};
+        stale = !ez_stat_mtime_ts(path, &mtime) || ez_time_gt(mtime, output_mtime);
+        if (stale) {
+            break;
+        }
+        p = skip_rule_space(p, end);
+    }
+    free(path);
+    free(data);
+    return stale;
+}
+
 int ez_write_file(const char *path, const void *data, size_t size)
 {
     if (ez_mkdir_parent(path) != 0) {

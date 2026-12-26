@@ -38,6 +38,7 @@ int ez_stat_mtime(const char *path, time_t *out_mtime);
 int ez_stat_mtime_ts(const char *path, EzTime *out_mtime);
 int ez_time_gt(EzTime a, EzTime b);
 char *ez_read_file(const char *path, size_t *out_size);
+int ez_depfile_needs_rebuild(const char *dep_path, EzTime output_mtime);
 int ez_write_file(const char *path, const void *data, size_t size);
 int ez_cmd_stamp_matches(const char *stamp_path, const EzStrVec *cmd);
 int ez_cmd_stamp_write(const char *stamp_path, const EzStrVec *cmd);
