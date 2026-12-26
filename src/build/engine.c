@@ -404,7 +404,8 @@ static void prepare_compile_job(const Target *t, const char *src, const char *ob
     EzTime obj_mtime = {0};
     int has_src = ez_stat_mtime_ts(src, &src_mtime);
     int has_obj = ez_stat_mtime_ts(obj, &obj_mtime);
-    int need_compile = !has_obj || (has_src && ez_time_gt(src_mtime, obj_mtime)) ||
+    int need_compile = g_state.cfg.rebuild || !has_obj ||
+                       (has_src && ez_time_gt(src_mtime, obj_mtime)) ||
                        !ez_cmd_stamp_matches(stamp_path, &cmd) ||
                        ez_depfile_is_stale(dep_path, obj_mtime);
 
@@ -447,12 +448,13 @@ static int run_compile_jobs(const EzCompileJobVec *jobs, int *need_relink)
     for (size_t i = 0; i < jobs->count; i++) {
         proc_jobs[i].cmd = &jobs->items[i].cmd;
         proc_jobs[i].label = jobs->items[i].label;
+        proc_jobs[i].name = jobs->items[i].src;
         proc_jobs[i].ran = 0;
         proc_jobs[i].exit_code = 0;
     }
 
     int rc = ez_run_processes(proc_jobs, jobs->count, g_state.jobs, g_state.cfg.verbose,
-                              g_state.cfg.dry_run);
+                              g_state.cfg.dry_run, g_state.cfg.plain);
     for (size_t i = 0; i < jobs->count; i++) {
         if (proc_jobs[i].ran && proc_jobs[i].exit_code == 0) {
             if (!g_state.cfg.dry_run &&
@@ -734,7 +736,7 @@ int build_target(Target *t)
 
     EzTime out_mtime = {0};
     int has_out = ez_stat_mtime_ts(out_path, &out_mtime);
-    int need_relink = !has_out;
+    int need_relink = !has_out || g_state.cfg.rebuild;
     int rc = 0;
 
     EzCompileJobVec jobs = {0};
@@ -833,8 +835,12 @@ int ez_apply_cli(int argc, char **argv)
             g_state.cfg.verbose = 1;
         } else if (strcmp(argv[i], "--dry-run") == 0) {
             g_state.cfg.dry_run = 1;
+        } else if (strcmp(argv[i], "--plain") == 0) {
+            g_state.cfg.plain = 1;
         } else if (strcmp(argv[i], "--clean") == 0) {
             g_state.cfg.clean = 1;
+        } else if (strcmp(argv[i], "--rebuild") == 0) {
+            g_state.cfg.rebuild = 1;
         } else if (strcmp(argv[i], "--list") == 0) {
             g_state.list_mode = 1;
         } else if (strncmp(argv[i], "--task=", 7) == 0) {
@@ -886,6 +892,9 @@ int ez_run_main(void)
         return clean_out_dir();
     }
     if (parse_jobs_count(g_state.cfg.jobs, &g_state.jobs) != 0) {
+        return -1;
+    }
+    if (g_state.cfg.rebuild && clean_out_dir() != 0) {
         return -1;
     }
 

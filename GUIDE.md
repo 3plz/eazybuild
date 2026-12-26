@@ -81,8 +81,10 @@ If no task is given, `eazybuild` runs `build`.
 | `-r, --release` | Build with `release_flags` |
 | `-v, --verbose` | Print executed commands |
 | `-n, --dry-run` | Print actions without executing them |
+| `--plain` | Use line-by-line compile output instead of live progress bars |
 | `-l, --list` | List tasks defined in `build.c` |
 | `--clean` | Remove `OUT_DIR` and `.eazybuild/` |
+| `--rebuild` | Remove `OUT_DIR` and `.eazybuild/`, then rebuild |
 | `-h, --help` | Show help |
 
 Running `eazybuild clean` executes your `EZ_TASK(clean)` if you defined one; otherwise it runs the built-in clean. `--clean` always runs the built-in clean.
@@ -96,6 +98,7 @@ eazybuild run -- --help
 eazybuild fmt build
 eazybuild -v --dry-run
 eazybuild --clean
+eazybuild --rebuild
 ```
 
 ## Targets
@@ -200,5 +203,5 @@ Task helpers:
 ## Current Notes
 
 - `EZ_TASK` uses `__attribute__((constructor))` (GCC/Clang).
-- Compilation within each target runs in parallel when `JOBSCOUNT` is set to `> 1` or `nproc` (diagnostics are buffered per job when running multiple processes).
+- Compilation within each target runs in parallel when `JOBSCOUNT` is set to `> 1` or `nproc` (diagnostics are buffered per job when running multiple processes). In interactive terminals, parallel compilation renders per-worker progress bars and a `[Total]` bar by default; pass `--plain` for the line-by-line output.
 - Targets POSIX systems (tested on Linux).

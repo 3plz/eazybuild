@@ -25,7 +25,9 @@ typedef struct {
     EzStrVec task_args;
     int verbose;
     int dry_run;
+    int plain;
     int clean;
+    int rebuild;
     int list;
     int show_help;
 } CliOptions;
@@ -41,13 +43,15 @@ static void print_usage(const char *prog)
             "  -r, --release       Build with release flags\n"
             "  -v, --verbose       Print executed commands\n"
             "  -n, --dry-run       Print actions without executing them\n"
+            "      --plain         Use line-by-line compile output instead of progress bars\n"
             "  -l, --list          List tasks defined in build script\n"
             "      --clean         Remove build output and %s cache\n"
+            "      --rebuild       Remove build output and %s cache, then rebuild\n"
             "  -h, --help          Show this help message\n"
             "\n"
             "Note:\n"
             "  $CC (or cc) compiles build.c itself; COMPILER in build.c applies to targets.\n",
-            prog, EZ_CACHE_DIR);
+            prog, EZ_CACHE_DIR, EZ_CACHE_DIR);
 }
 
 static int ends_with(const char *s, const char *suffix)
@@ -409,6 +413,8 @@ static int parse_cli(int argc, char **argv, CliOptions *opts)
             after_sep = 1;
         } else if (strcmp(arg, "--clean") == 0) {
             opts->clean = 1;
+        } else if (strcmp(arg, "--rebuild") == 0) {
+            opts->rebuild = 1;
         } else if (strcmp(arg, "-d") == 0 || strcmp(arg, "--debug") == 0) {
             opts->profile = "debug";
         } else if (strcmp(arg, "-r") == 0 || strcmp(arg, "--release") == 0) {
@@ -417,6 +423,8 @@ static int parse_cli(int argc, char **argv, CliOptions *opts)
             opts->verbose = 1;
         } else if (strcmp(arg, "-n") == 0 || strcmp(arg, "--dry-run") == 0) {
             opts->dry_run = 1;
+        } else if (strcmp(arg, "--plain") == 0) {
+            opts->plain = 1;
         } else if (strcmp(arg, "-l") == 0 || strcmp(arg, "--list") == 0) {
             opts->list = 1;
         } else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
@@ -493,6 +501,23 @@ int main(int argc, char **argv)
     build_runner_compile_cmd(runtime_dir, runner_c, runner_bin, &rt_sources, &compile_cmd,
                              &rt_owned);
 
+    if (opts.rebuild && !opts.clean && !opts.list) {
+        struct stat st;
+        if (stat(EZ_CACHE_DIR, &st) == 0) {
+            if (opts.dry_run || opts.verbose) {
+                fprintf(stdout, "[clean] %s\n", EZ_CACHE_DIR);
+            }
+            if (!opts.dry_run && ez_remove_tree(EZ_CACHE_DIR) != 0) {
+                ez_strvec_free(&compile_cmd);
+                ez_strvec_free(&rt_headers);
+                ez_strvec_free(&rt_sources);
+                free_owned_strings(&rt_owned);
+                free_cli_options(&opts);
+                return 1;
+            }
+        }
+    }
+
     if (!runtime_is_fresh(runner_c, runner_bin, runner_stamp, build_abs, &rt_headers, &rt_sources,
                           &compile_cmd)) {
         int ok = ez_mkdir_p(EZ_CACHE_DIR) == 0 && write_runner_source(runner_c, build_abs) == 0;
@@ -518,7 +543,7 @@ int main(int argc, char **argv)
     ez_strvec_free(&rt_sources);
     free_owned_strings(&rt_owned);
 
-    if (!opts.clean && !opts.list && opts.tasks.count == 1 &&
+    if (!opts.clean && !opts.list && !opts.rebuild && opts.tasks.count == 1 &&
         strcmp(opts.tasks.items[0], "clean") == 0 && !runner_has_task(runner_bin, "clean")) {
         opts.clean = 1;
         opts.tasks.count = 0;
@@ -537,11 +562,17 @@ int main(int argc, char **argv)
     if (opts.dry_run) {
         ez_strvec_push(&runner_cmd, "--dry-run");
     }
+    if (opts.plain) {
+        ez_strvec_push(&runner_cmd, "--plain");
+    }
     if (opts.list) {
         ez_strvec_push(&runner_cmd, "--list");
     } else if (opts.clean) {
         ez_strvec_push(&runner_cmd, "--clean");
     } else {
+        if (opts.rebuild) {
+            ez_strvec_push(&runner_cmd, "--rebuild");
+        }
         for (size_t i = 0; i < opts.tasks.count; i++) {
             char *task_arg = ez_printf_alloc("--task=%s", opts.tasks.items[i]);
             ez_strvec_push(&owned, task_arg);

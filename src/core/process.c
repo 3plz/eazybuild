@@ -7,11 +7,14 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -26,7 +29,32 @@ typedef struct {
     char *err_buf;
     size_t err_len;
     size_t err_cap;
+    double start_s;
 } EzActiveProc;
+
+typedef struct {
+    int enabled;
+    int drawn;
+    size_t limit;
+    size_t count;
+    size_t slot_digits;
+    size_t prefix_w;
+    size_t name_w;
+    size_t left_w;
+    size_t bar_w;
+    size_t suffix_w;
+    double start_s;
+    double last_draw_s;
+    size_t *done_by_slot;
+    char *frame_buf;
+    size_t frame_len;
+    size_t frame_cap;
+} EzProgressUI;
+
+static volatile sig_atomic_t g_tui_cursor_hidden;
+static struct sigaction g_old_sigint;
+static struct sigaction g_old_sigterm;
+static int g_tui_sigs_installed;
 
 static void print_cmd(const EzStrVec *cmd)
 {
@@ -92,6 +120,362 @@ static void append_buf(char **buf, size_t *len, size_t *cap, const char *data, s
     *len += n;
 }
 
+static void append_cstr(char **buf, size_t *len, size_t *cap, const char *s)
+{
+    append_buf(buf, len, cap, s, strlen(s));
+}
+
+static void append_repeat(char **buf, size_t *len, size_t *cap, char ch, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        append_buf(buf, len, cap, &ch, 1);
+    }
+}
+
+static double monotonic_seconds(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static size_t count_digits(size_t value)
+{
+    size_t digits = 1;
+    while (value >= 10) {
+        value /= 10;
+        digits++;
+    }
+    return digits;
+}
+
+static const char *job_display_name(const EzProcessJob *job)
+{
+    if (job->name && job->name[0] != '\0') {
+        return job->name;
+    }
+    if (job->label && job->label[0] != '\0') {
+        return job->label;
+    }
+    if (job->cmd && job->cmd->count > 0 && job->cmd->items[0]) {
+        return job->cmd->items[0];
+    }
+    return "";
+}
+
+static void append_sanitized_name(char **buf, size_t *len, size_t *cap, const char *src,
+                                  size_t width)
+{
+    size_t src_len = strlen(src);
+    if (src_len <= width) {
+        for (size_t i = 0; i < src_len; i++) {
+            unsigned char c = (unsigned char)src[i];
+            char out = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+            append_buf(buf, len, cap, &out, 1);
+        }
+        append_repeat(buf, len, cap, ' ', width - src_len);
+        return;
+    }
+
+    if (width <= 3) {
+        append_repeat(buf, len, cap, '.', width);
+        return;
+    }
+
+    size_t tail_max = width - 3;
+    size_t start = src_len - tail_max;
+    while (start < src_len && (((unsigned char)src[start] & 0xC0) == 0x80)) {
+        start++;
+    }
+    size_t copied = src_len - start;
+    append_buf(buf, len, cap, "...", 3);
+    for (size_t i = start; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        char out = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+        append_buf(buf, len, cap, &out, 1);
+    }
+    if (copied < tail_max) {
+        append_repeat(buf, len, cap, ' ', tail_max - copied);
+    }
+}
+
+static void tui_signal_handler(int sig)
+{
+    int saved_errno = errno;
+    if (g_tui_cursor_hidden) {
+        const char seq[] = "\x1b[?25h\n";
+        ssize_t written = write(STDOUT_FILENO, seq, sizeof(seq) - 1);
+        (void)written;
+        g_tui_cursor_hidden = 0;
+    }
+    const struct sigaction *old = (sig == SIGINT) ? &g_old_sigint : &g_old_sigterm;
+    sigaction(sig, old, NULL);
+    errno = saved_errno;
+    raise(sig);
+}
+
+static void tui_install_signals(void)
+{
+    if (g_tui_sigs_installed) {
+        return;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = tui_signal_handler;
+    sigemptyset(&sa.sa_mask);
+
+    sigaction(SIGINT, NULL, &g_old_sigint);
+    if (g_old_sigint.sa_handler != SIG_IGN) {
+        sigaction(SIGINT, &sa, NULL);
+    }
+    sigaction(SIGTERM, NULL, &g_old_sigterm);
+    if (g_old_sigterm.sa_handler != SIG_IGN) {
+        sigaction(SIGTERM, &sa, NULL);
+    }
+    g_tui_sigs_installed = 1;
+}
+
+static void tui_restore_signals(void)
+{
+    if (!g_tui_sigs_installed) {
+        return;
+    }
+    if (g_old_sigint.sa_handler != SIG_IGN) {
+        sigaction(SIGINT, &g_old_sigint, NULL);
+    }
+    if (g_old_sigterm.sa_handler != SIG_IGN) {
+        sigaction(SIGTERM, &g_old_sigterm, NULL);
+    }
+    g_tui_sigs_installed = 0;
+}
+
+static void tui_clear(EzProgressUI *ui)
+{
+    if (!ui || !ui->enabled || !ui->drawn) {
+        return;
+    }
+    fprintf(stdout, "\x1b[%zuA\r\x1b[J", ui->limit + 1);
+    fflush(stdout);
+    ui->drawn = 0;
+}
+
+static void tui_init(EzProgressUI *ui, size_t count, size_t limit, int plain)
+{
+    memset(ui, 0, sizeof(*ui));
+    if (plain || !isatty(STDOUT_FILENO)) {
+        return;
+    }
+
+    const char *term = getenv("TERM");
+    if (!term || term[0] == '\0' || strcmp(term, "dumb") == 0) {
+        return;
+    }
+
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    size_t term_cols = 80;
+    size_t term_rows = 0;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0) {
+        if (ws.ws_col > 0) {
+            term_cols = (size_t)ws.ws_col;
+        }
+        if (ws.ws_row > 0) {
+            term_rows = (size_t)ws.ws_row;
+        }
+    }
+    if (term_rows > 0 && limit + 2 > term_rows) {
+        return;
+    }
+
+    size_t slot_digits = count_digits(limit);
+    size_t total_digits = count_digits(count);
+    size_t prefix_w = slot_digits + 4;
+    size_t suffix_w = total_digits * 2 + 1;
+    if (suffix_w < 6) {
+        suffix_w = 6;
+    }
+
+    size_t min_left = prefix_w + 8;
+    if (min_left < 7) {
+        min_left = 7;
+    }
+
+    size_t bar_w = 21;
+    size_t fixed = 2 + suffix_w + 1 + (bar_w + 2);
+    while (bar_w > 12 && (term_cols <= fixed + 1 || term_cols - 1 - fixed < min_left)) {
+        bar_w--;
+        fixed = 2 + suffix_w + 1 + (bar_w + 2);
+    }
+
+    if (term_cols <= fixed + 1) {
+        return;
+    }
+    size_t left_w = term_cols - 1 - fixed;
+    if (left_w < 7 || left_w < prefix_w + 6) {
+        return;
+    }
+
+    ui->enabled = 1;
+    ui->limit = limit;
+    ui->count = count;
+    ui->slot_digits = slot_digits;
+    ui->prefix_w = prefix_w;
+    ui->left_w = left_w;
+    ui->name_w = left_w - prefix_w;
+    ui->bar_w = bar_w;
+    ui->suffix_w = suffix_w;
+    ui->start_s = monotonic_seconds();
+    ui->last_draw_s = ui->start_s - 1.0;
+    ui->done_by_slot = ez_xmalloc(limit * sizeof(*ui->done_by_slot));
+    memset(ui->done_by_slot, 0, limit * sizeof(*ui->done_by_slot));
+    tui_install_signals();
+}
+
+static void tui_append_bar(EzProgressUI *ui, size_t filled)
+{
+    if (filled > ui->bar_w) {
+        filled = ui->bar_w;
+    }
+    append_buf(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, "[", 1);
+    append_repeat(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, '#', filled);
+    append_repeat(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, '-', ui->bar_w - filled);
+    append_buf(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, "]", 1);
+}
+
+static void tui_render(EzProgressUI *ui, const EzActiveProc *slots, const EzProcessJob *jobs,
+                       size_t done_count, int queue_empty, int is_final, int failed)
+{
+    if (!ui->enabled) {
+        return;
+    }
+
+    double now = monotonic_seconds();
+    ui->frame_len = 0;
+
+    if (!ui->drawn) {
+        append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, "\x1b[?25l");
+        g_tui_cursor_hidden = 1;
+    } else {
+        char move_up[32];
+        snprintf(move_up, sizeof(move_up), "\x1b[%zuA\r", ui->limit + 1);
+        append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, move_up);
+    }
+
+    for (size_t s = 0; s < ui->limit; s++) {
+        char prefix[32];
+        snprintf(prefix, sizeof(prefix), "[%*zu]: ", (int)ui->slot_digits, s + 1);
+        append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, prefix);
+
+        size_t filled = 0;
+        char suffix[64];
+        memset(suffix, ' ', ui->suffix_w);
+        suffix[ui->suffix_w] = '\0';
+
+        if (slots[s].in_use) {
+            const char *name = job_display_name(&jobs[slots[s].job_idx]);
+            append_sanitized_name(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, name, ui->name_w);
+
+            double elapsed = now - slots[s].start_s;
+            if (elapsed < 0.0) {
+                elapsed = 0.0;
+            }
+            /* Compiler processes do not report percent completion, so fill smoothly by elapsed time
+             * and cap below 100% until the process exits. */
+            double frac = elapsed / (elapsed + 0.35);
+            filled = (size_t)(frac * (double)ui->bar_w);
+            if (filled < 1) {
+                filled = 1;
+            }
+            if (filled >= ui->bar_w) {
+                filled = ui->bar_w - 1;
+            }
+
+            if (elapsed < 999.95) {
+                snprintf(suffix, sizeof(suffix), "%*.1fs", (int)(ui->suffix_w - 1), elapsed);
+            } else {
+                snprintf(suffix, sizeof(suffix), "%*.0fs", (int)(ui->suffix_w - 1), elapsed);
+            }
+        } else if ((is_final || queue_empty) && ui->done_by_slot[s] > 0) {
+            char done_label[48];
+            snprintf(done_label, sizeof(done_label), "done (%zu)", ui->done_by_slot[s]);
+            append_sanitized_name(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, done_label,
+                                  ui->name_w);
+            filled = ui->bar_w;
+        } else {
+            append_sanitized_name(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, "idle",
+                                  ui->name_w);
+            filled = 0;
+        }
+
+        append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, "  ");
+        append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, suffix);
+        append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, " ");
+        tui_append_bar(ui, filled);
+        append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, "\x1b[K\n");
+    }
+
+    const char *total_label = "[Total]";
+    size_t total_label_len = strlen(total_label);
+    char total_suffix[96];
+    snprintf(total_suffix, sizeof(total_suffix), "%zu/%zu", done_count, ui->count);
+    size_t total_suffix_len = strlen(total_suffix);
+    size_t total_budget = ui->left_w + 2 + ui->suffix_w;
+
+    if (is_final) {
+        char extra[32];
+        if (failed) {
+            snprintf(extra, sizeof(extra), " fail");
+        } else {
+            double total_elapsed = now - ui->start_s;
+            if (total_elapsed < 0.0) {
+                total_elapsed = 0.0;
+            }
+            snprintf(extra, sizeof(extra), "  %.1fs", total_elapsed);
+        }
+        size_t extra_len = strlen(extra);
+        if (total_label_len + 2 + total_suffix_len + extra_len <= total_budget &&
+            total_suffix_len + extra_len < sizeof(total_suffix)) {
+            memcpy(total_suffix + total_suffix_len, extra, extra_len + 1);
+            total_suffix_len += extra_len;
+        }
+    }
+
+    append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, total_label);
+    if (total_budget > total_label_len + total_suffix_len) {
+        append_repeat(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, ' ',
+                      total_budget - total_label_len - total_suffix_len);
+    }
+    append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, total_suffix);
+    append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, " ");
+
+    size_t total_filled = ui->count > 0 ? (done_count * ui->bar_w) / ui->count : ui->bar_w;
+    tui_append_bar(ui, total_filled);
+    append_cstr(&ui->frame_buf, &ui->frame_len, &ui->frame_cap, "\x1b[K\n");
+
+    fwrite(ui->frame_buf, 1, ui->frame_len, stdout);
+    fflush(stdout);
+    ui->drawn = 1;
+    ui->last_draw_s = now;
+}
+
+static void tui_finish(EzProgressUI *ui)
+{
+    if (ui->enabled) {
+        if (g_tui_cursor_hidden) {
+            fwrite("\x1b[?25h", 1, 6, stdout);
+            fflush(stdout);
+            g_tui_cursor_hidden = 0;
+        }
+        tui_restore_signals();
+    }
+    free(ui->done_by_slot);
+    free(ui->frame_buf);
+    memset(ui, 0, sizeof(*ui));
+}
+
 static void flush_active_output(const EzActiveProc *slot)
 {
     if (slot->out_len > 0) {
@@ -115,19 +499,22 @@ static void release_active_slot(EzActiveProc *slot)
     slot->stderr_fd = -1;
 }
 
-static int spawn_buffered_job(EzActiveProc *slot, EzProcessJob *job, size_t job_idx, int verbose)
+static int spawn_buffered_job(EzActiveProc *slot, EzProcessJob *job, size_t job_idx, int verbose,
+                              EzProgressUI *ui)
 {
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
 
     if (pipe(out_pipe) != 0) {
+        tui_clear(ui);
         fprintf(stderr, "eazybuild: pipe failed: %s\n", strerror(errno));
         return -1;
     }
     if (pipe(err_pipe) != 0) {
-        fprintf(stderr, "eazybuild: pipe failed: %s\n", strerror(errno));
         close(out_pipe[0]);
         close(out_pipe[1]);
+        tui_clear(ui);
+        fprintf(stderr, "eazybuild: pipe failed: %s\n", strerror(errno));
         return -1;
     }
 
@@ -136,23 +523,31 @@ static int spawn_buffered_job(EzActiveProc *slot, EzProcessJob *job, size_t job_
 
     char **argv = build_argv(job->cmd);
 
-    if (job->label) {
-        fprintf(stdout, "%s\n", job->label);
-    }
-    if (verbose) {
-        print_cmd(job->cmd);
+    if (ui && ui->enabled) {
+        if (verbose) {
+            tui_clear(ui);
+            print_cmd(job->cmd);
+        }
+    } else {
+        if (job->label) {
+            fprintf(stdout, "%s\n", job->label);
+        }
+        if (verbose) {
+            print_cmd(job->cmd);
+        }
     }
     fflush(stdout);
     fflush(stderr);
 
     pid_t pid = fork();
     if (pid < 0) {
-        fprintf(stderr, "eazybuild: fork failed: %s\n", strerror(errno));
         free(argv);
         close(out_pipe[0]);
         close(out_pipe[1]);
         close(err_pipe[0]);
         close(err_pipe[1]);
+        tui_clear(ui);
+        fprintf(stderr, "eazybuild: fork failed: %s\n", strerror(errno));
         return -1;
     }
 
@@ -192,6 +587,7 @@ static int spawn_buffered_job(EzActiveProc *slot, EzProcessJob *job, size_t job_
     slot->err_buf = NULL;
     slot->err_len = 0;
     slot->err_cap = 0;
+    slot->start_s = monotonic_seconds();
 
     job->ran = 1;
     return 0;
@@ -276,7 +672,8 @@ int ez_run_process(const EzStrVec *cmd, int verbose, int dry_run)
     return 1;
 }
 
-int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose, int dry_run)
+int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose, int dry_run,
+                     int plain)
 {
     for (size_t i = 0; i < count; i++) {
         jobs[i].ran = 0;
@@ -324,9 +721,14 @@ int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose
         slots[i].stderr_fd = -1;
     }
 
+    EzProgressUI ui;
+    tui_init(&ui, count, limit, plain);
+
     size_t next_idx = 0;
     size_t active = 0;
+    size_t done_count = 0;
     int failed = 0;
+    int state_changed = 0;
 
     while ((!failed && next_idx < count) || active > 0) {
         while (!failed && active < limit && next_idx < count) {
@@ -334,17 +736,25 @@ int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose
             while (slots[s].in_use) {
                 s++;
             }
-            if (spawn_buffered_job(&slots[s], &jobs[next_idx], next_idx, verbose) != 0) {
+            if (spawn_buffered_job(&slots[s], &jobs[next_idx], next_idx, verbose, &ui) != 0) {
                 jobs[next_idx].exit_code = -1;
                 failed = 1;
+                state_changed = 1;
                 break;
             }
             next_idx++;
             active++;
+            state_changed = 1;
         }
 
         if (active == 0) {
             break;
+        }
+
+        if (ui.enabled &&
+            (state_changed || !ui.drawn || monotonic_seconds() - ui.last_draw_s >= 0.05)) {
+            tui_render(&ui, slots, jobs, done_count, failed || next_idx >= count, 0, failed);
+            state_changed = 0;
         }
 
         size_t nfds = 0;
@@ -371,11 +781,12 @@ int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose
         }
 
         if (nfds > 0) {
-            int prc = poll(pfds, (nfds_t)nfds, -1);
+            int prc = poll(pfds, (nfds_t)nfds, ui.enabled ? 50 : -1);
             if (prc < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
+                tui_clear(&ui);
                 fprintf(stderr, "eazybuild: poll failed: %s\n", strerror(errno));
                 failed = 1;
                 for (size_t s = 0; s < limit; s++) {
@@ -404,14 +815,28 @@ int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose
                 exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
             }
             jobs[slots[s].job_idx].exit_code = exit_code;
+            if (ui.enabled && (slots[s].out_len > 0 || slots[s].err_len > 0)) {
+                tui_clear(&ui);
+            }
             flush_active_output(&slots[s]);
             if (exit_code != 0) {
                 failed = 1;
+            } else {
+                done_count++;
+                if (ui.enabled) {
+                    ui.done_by_slot[s]++;
+                }
             }
             release_active_slot(&slots[s]);
             active--;
+            state_changed = 1;
         }
     }
+
+    if (ui.enabled && (ui.drawn || done_count > 0 || !failed)) {
+        tui_render(&ui, slots, jobs, done_count, 1, 1, failed);
+    }
+    tui_finish(&ui);
 
     free(pfd_is_err);
     free(pfd_slot);

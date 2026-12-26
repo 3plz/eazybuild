@@ -103,7 +103,9 @@ typedef struct {
     BuildProfile profile;
     int verbose;
     int dry_run;
+    int plain;
     int clean;
+    int rebuild;
 } EzConfig;
 
 #if defined(__GNUC__) || defined(__clang__)
