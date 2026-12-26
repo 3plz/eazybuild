@@ -689,25 +689,8 @@ int ez_shell(const char *command)
     return ez_run_shell(command, g_state.cfg.verbose, g_state.cfg.dry_run);
 }
 
-int build_target(Target *t)
+static int build_target_impl(Target *t)
 {
-    ensure_initialized();
-
-    if (!t || !t->name || t->name[0] == '\0') {
-        fprintf(stderr, "eazybuild: target is missing a name\n");
-        return -1;
-    }
-    if (t->built == 2) {
-        return 0;
-    }
-    if (t->built == 1) {
-        fprintf(stderr, "eazybuild: dependency cycle detected at target '%s'\n", t->name);
-        return -1;
-    }
-
-    t->built = 1;
-    g_state.built_any = 1;
-
     for (size_t i = 0; i < t->deps.count; i++) {
         if (build_target(t->deps.items[i]) != 0) {
             return -1;
@@ -809,8 +792,30 @@ int build_target(Target *t)
         return -1;
     }
 
-    t->built = 2;
     return 0;
+}
+
+int build_target(Target *t)
+{
+    ensure_initialized();
+
+    if (!t || !t->name || t->name[0] == '\0') {
+        fprintf(stderr, "eazybuild: target is missing a name\n");
+        return -1;
+    }
+    if (t->built == 2) {
+        return 0;
+    }
+    if (t->built == 1) {
+        fprintf(stderr, "eazybuild: dependency cycle detected at target '%s'\n", t->name);
+        return -1;
+    }
+
+    t->built = 1;
+    g_state.built_any = 1;
+    int rc = build_target_impl(t);
+    t->built = rc == 0 ? 2 : 0;
+    return rc;
 }
 
 void ez_init(const EzConfig *cfg)
