@@ -886,8 +886,17 @@ static int clean_out_dir(void)
     }
 
     struct stat st;
-    if (lstat(g_state.cfg.out_dir, &st) != 0 && errno == ENOENT) {
-        return 0;
+    if (lstat(g_state.cfg.out_dir, &st) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        fprintf(stderr, "eazybuild: cannot inspect '%s': %s\n", g_state.cfg.out_dir,
+                strerror(errno));
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+        fprintf(stderr, "eazybuild: output path is not a directory: '%s'\n", g_state.cfg.out_dir);
+        return -1;
     }
 
     if (g_state.cfg.dry_run || g_state.cfg.verbose) {

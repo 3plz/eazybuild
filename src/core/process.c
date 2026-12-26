@@ -672,6 +672,20 @@ int ez_run_process(const EzStrVec *cmd, int verbose, int dry_run)
     return 1;
 }
 
+int ez_replace_process(const EzStrVec *cmd, int verbose)
+{
+    if (verbose) {
+        print_cmd(cmd);
+    }
+    char **argv = build_argv(cmd);
+    fflush(stdout);
+    fflush(stderr);
+    execvp(argv[0], argv);
+    fprintf(stderr, "eazybuild: exec '%s' failed: %s\n", argv[0], strerror(errno));
+    free(argv);
+    return 127;
+}
+
 int ez_run_processes(EzProcessJob *jobs, size_t count, int max_jobs, int verbose, int dry_run,
                      int plain)
 {

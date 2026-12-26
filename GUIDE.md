@@ -89,6 +89,8 @@ If no task is given, `eazybuild` runs `build`.
 
 Running `eazybuild clean` executes your `EZ_TASK(clean)` if you defined one; otherwise it runs the built-in clean. `--clean` always runs the built-in clean.
 
+On a cold or stale cache, `--dry-run` prints the commands that would compile the build runner. An up-to-date cached runner can also show the task's planned build actions.
+
 Common commands:
 
 ```bash
@@ -198,7 +200,7 @@ Task helpers:
 - Header dependencies are tracked with `-MMD -MP -MF <obj>.d`.
 - Exact compile and link commands are saved in `<obj>.cmd` and `<OUT_DIR>/obj/.links/<output>.cmd`, so changing flags, defines, libs, sources, compiler, or profile triggers rebuilds automatically.
 - Static libraries (`.a`) are removed before `ar rcs` so deleted source files do not leave stale objects behind.
-- The compiled build runner is cached in `.eazybuild/`. All `.c` and `.h` files under `<runtime>/core/` and `<runtime>/build/` are discovered dynamically.
+- The compiled build runner is cached in `.eazybuild/`. The cache tracks the build script's included headers and discovers all `.c` and `.h` files under `<runtime>/core/` and `<runtime>/build/` dynamically. The project keeps a `.eazybuild.lock` file so concurrent invocations can coordinate cache updates and cleanup.
 
 ## Current Notes
 

@@ -5,6 +5,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #endif
 
 #define EZ_CACHE_DIR ".eazybuild"
+#define EZ_CACHE_LOCK ".eazybuild.lock"
 #define EZ_RUNNER_SRC EZ_CACHE_DIR "/runner.c"
 #define EZ_RUNNER_OBJ EZ_CACHE_DIR "/runner.o"
 #define EZ_RUNNER_DEP EZ_CACHE_DIR "/runner.d"
@@ -325,8 +327,46 @@ static int write_runner_alias(const char *alias, const char *path)
     return -1;
 }
 
-static int refresh_runner(const CliOptions *opts, const char *runtime_dir, const char *build_abs,
-                          const EzStrVec *headers, const EzStrVec *sources)
+static int lock_runner_cache(int dry_run, int *lock_fd)
+{
+    int mode = dry_run ? O_RDONLY : O_RDWR | O_CREAT;
+    int fd = open(EZ_CACHE_LOCK, mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0666);
+    if (fd < 0) {
+        if (dry_run && errno == ENOENT) {
+            *lock_fd = -1;
+            return 0;
+        }
+        fprintf(stderr, "eazybuild: cannot open '%s': %s\n", EZ_CACHE_LOCK, strerror(errno));
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "eazybuild: '%s' must be a regular file\n", EZ_CACHE_LOCK);
+        close(fd);
+        return -1;
+    }
+    struct flock lock = {.l_type = dry_run ? F_RDLCK : F_WRLCK, .l_whence = SEEK_SET};
+    while (fcntl(fd, F_SETLKW, &lock) != 0) {
+        if (errno != EINTR) {
+            fprintf(stderr, "eazybuild: cannot lock '%s': %s\n", EZ_CACHE_LOCK, strerror(errno));
+            close(fd);
+            return -1;
+        }
+    }
+    *lock_fd = fd;
+    return 0;
+}
+
+typedef enum {
+    RUNNER_ERROR = -1,
+    RUNNER_READY = 0,
+    RUNNER_PLAN_ONLY,
+} RunnerStatus;
+
+static RunnerStatus refresh_runner(const CliOptions *opts, const char *runtime_dir,
+                                   const char *build_abs, const EzStrVec *headers,
+                                   const EzStrVec *sources, int lock_fd)
 {
     const char *cc = getenv("CC");
     if (!cc || cc[0] == '\0') {
@@ -382,27 +422,37 @@ static int refresh_runner(const CliOptions *opts, const char *runtime_dir, const
         ez_strvec_push(&stamp, link.items[i]);
     }
 
-    int rc = 0;
-    if (!runtime_is_fresh(headers, sources, &stamp)) {
+    int fresh = lock_fd >= 0 && runtime_is_fresh(headers, sources, &stamp);
+    int rebuild = opts->rebuild && !opts->clean && !opts->list;
+    RunnerStatus result = RUNNER_READY;
+    if (opts->dry_run && (!fresh || rebuild)) {
+        fprintf(stdout, "[self] would compile %s\n", opts->build_file);
+        ez_run_process(&compile, 0, 1);
+        ez_run_process(&link, 0, 1);
+        if (!fresh) {
+            fprintf(stdout, "[self] task actions require an up-to-date cached runner\n");
+            result = RUNNER_PLAN_ONLY;
+        }
+    } else if (!fresh) {
         if (opts->verbose) {
             fprintf(stdout, "[self] compiling %s\n", opts->build_file);
         }
         if (unlink(EZ_RUNNER_STAMP) != 0 && errno != ENOENT) {
             fprintf(stderr, "eazybuild: cannot invalidate '%s': %s\n", EZ_RUNNER_STAMP,
                     strerror(errno));
-            rc = -1;
+            result = RUNNER_ERROR;
         } else if (ez_mkdir_p(EZ_CACHE_DIR) != 0 ||
-            (alias_header && write_runner_alias(EZ_RUNNER_API, public_header) != 0) ||
-            (alias_script && write_runner_alias(EZ_RUNNER_SCRIPT, build_abs) != 0) ||
-            ez_write_file(EZ_RUNNER_SRC, runner_source, sizeof(runner_source) - 1) != 0 ||
-            ez_run_process(&compile, opts->verbose, 0) != 0 ||
-            ez_run_process(&link, opts->verbose, 0) != 0) {
-            rc = -1;
+                   (alias_header && write_runner_alias(EZ_RUNNER_API, public_header) != 0) ||
+                   (alias_script && write_runner_alias(EZ_RUNNER_SCRIPT, build_abs) != 0) ||
+                   ez_write_file(EZ_RUNNER_SRC, runner_source, sizeof(runner_source) - 1) != 0 ||
+                   ez_run_process(&compile, opts->verbose, 0) != 0 ||
+                   ez_run_process(&link, opts->verbose, 0) != 0) {
+            result = RUNNER_ERROR;
         } else if (rename(EZ_RUNNER_NEW, EZ_RUNNER_BIN) != 0) {
             fprintf(stderr, "eazybuild: cannot replace '%s': %s\n", EZ_RUNNER_BIN, strerror(errno));
-            rc = -1;
-        } else {
-            rc = ez_cmd_stamp_write(EZ_RUNNER_STAMP, &stamp);
+            result = RUNNER_ERROR;
+        } else if (ez_cmd_stamp_write(EZ_RUNNER_STAMP, &stamp) != 0) {
+            result = RUNNER_ERROR;
         }
     }
     ez_strvec_free(&stamp);
@@ -413,7 +463,7 @@ static int refresh_runner(const CliOptions *opts, const char *runtime_dir, const
     free(script_quote_dir);
     free(public_header);
     free(include_flag);
-    return rc;
+    return result;
 }
 
 static int runner_has_task(const char *runner_bin, const char *name)
@@ -513,6 +563,12 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    int lock_fd;
+    if (lock_runner_cache(opts.dry_run, &lock_fd) != 0) {
+        free_cli_options(&opts);
+        return 1;
+    }
+
     if (opts.rebuild && !opts.clean && !opts.list) {
         struct stat st;
         if (stat(EZ_CACHE_DIR, &st) == 0) {
@@ -529,18 +585,18 @@ int main(int argc, char **argv)
     EzStrVec rt_headers = {0};
     EzStrVec rt_sources = {0};
     EzStrVec rt_owned = {0};
-    int ready = 0;
+    RunnerStatus runner = RUNNER_ERROR;
     if (collect_runtime_files(runtime_dir, &rt_headers, &rt_sources, &rt_owned) != 0) {
         fprintf(stderr, "eazybuild: no runtime source files found in '%s'\n", runtime_dir);
     } else {
-        ready = refresh_runner(&opts, runtime_dir, build_abs, &rt_headers, &rt_sources) == 0;
+        runner = refresh_runner(&opts, runtime_dir, build_abs, &rt_headers, &rt_sources, lock_fd);
     }
     ez_strvec_free(&rt_headers);
     ez_strvec_free(&rt_sources);
     free_owned_strings(&rt_owned);
-    if (!ready) {
+    if (runner != RUNNER_READY) {
         free_cli_options(&opts);
-        return 1;
+        return runner == RUNNER_PLAN_ONLY ? 0 : 1;
     }
 
     if (!opts.clean && !opts.list && !opts.rebuild && opts.tasks.count == 1 &&
@@ -587,7 +643,10 @@ int main(int argc, char **argv)
         }
     }
 
-    int rc = ez_run_process(&runner_cmd, opts.verbose, 0);
+    int clean_cache = opts.clean && !opts.list;
+    /* exec closes the cache lock after opening the runner, so tasks can invoke eazybuild again. */
+    int rc = clean_cache ? ez_run_process(&runner_cmd, opts.verbose, 0)
+                         : ez_replace_process(&runner_cmd, opts.verbose);
 
     for (size_t i = 0; i < owned.count; i++) {
         free((char *)owned.items[i]);
@@ -596,11 +655,11 @@ int main(int argc, char **argv)
     ez_strvec_free(&runner_cmd);
     free_cli_options(&opts);
 
-    if (opts.clean && !opts.list && rc == 0 && !opts.dry_run) {
-        if (opts.verbose) {
+    if (clean_cache && rc == 0) {
+        if (opts.verbose || opts.dry_run) {
             fprintf(stdout, "[clean] %s\n", EZ_CACHE_DIR);
         }
-        if (ez_remove_tree(EZ_CACHE_DIR) != 0) {
+        if (!opts.dry_run && ez_remove_tree(EZ_CACHE_DIR) != 0) {
             return 1;
         }
     }
