@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 void *ez_xmalloc(size_t size)
 {
@@ -277,10 +278,17 @@ int ez_is_safe_clean_path(const char *path)
     if (!path || path[0] == '\0') {
         return 0;
     }
-    if (strcmp(path, "/") == 0 || strcmp(path, ".") == 0 || strcmp(path, "..") == 0) {
-        return 0;
+    char *resolved = realpath(path, NULL);
+    if (!resolved) {
+        return errno == ENOENT;
     }
-    return 1;
+    char *cwd = getcwd(NULL, 0);
+    size_t len = strlen(resolved);
+    int safe = cwd && strcmp(resolved, "/") != 0 &&
+               !(strncmp(cwd, resolved, len) == 0 && (cwd[len] == '\0' || cwd[len] == '/'));
+    free(cwd);
+    free(resolved);
+    return safe;
 }
 
 static int remove_entry_cb(const char *path, const struct stat *sb, int typeflag, struct FTW *ftw)
@@ -298,8 +306,12 @@ static int remove_entry_cb(const char *path, const struct stat *sb, int typeflag
 int ez_remove_tree(const char *path)
 {
     struct stat st;
-    if (stat(path, &st) != 0) {
-        return 0;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        fprintf(stderr, "eazybuild: cannot inspect '%s': %s\n", path, strerror(errno));
+        return -1;
     }
     return nftw(path, remove_entry_cb, 32, FTW_DEPTH | FTW_PHYS);
 }

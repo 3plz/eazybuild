@@ -864,7 +864,7 @@ static int clean_out_dir(void)
     }
 
     struct stat st;
-    if (stat(g_state.cfg.out_dir, &st) != 0) {
+    if (lstat(g_state.cfg.out_dir, &st) != 0 && errno == ENOENT) {
         return 0;
     }
 
