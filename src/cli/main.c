@@ -350,8 +350,8 @@ static int write_runner_source(const char *runner_c, const char *build_abs)
                 "        return 1;\n"
                 "    }\n"
                 "    int rc = ez_run_main();\n"
-                "    ez_finish();\n"
-                "    return rc == 0 ? 0 : 1;\n"
+                "    int finish_rc = ez_finish();\n"
+                "    return rc == 0 && finish_rc == 0 ? 0 : 1;\n"
                 "}\n");
 
     fclose(fp);

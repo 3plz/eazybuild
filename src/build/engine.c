@@ -931,17 +931,17 @@ int ez_run_main(void)
     return 0;
 }
 
-void ez_finish(void)
+int ez_finish(void)
 {
     if (!g_state.initialized) {
-        return;
+        return 0;
     }
 
-    if (g_state.built_any && !g_state.cfg.clean && !g_state.list_mode && !g_state.query_task) {
-        if (g_state.cfg.compile_commands) {
-            ez_compdb_write(&g_state.compdb, g_state.cfg.out_dir, g_state.cfg.verbose,
+    int rc = 0;
+    if (g_state.built_any && g_state.cfg.compile_commands && !g_state.cfg.clean &&
+        !g_state.list_mode && !g_state.query_task) {
+        rc = ez_compdb_write(&g_state.compdb, g_state.cfg.out_dir, g_state.cfg.verbose,
                             g_state.cfg.dry_run);
-        }
     }
 
     ez_compdb_free(&g_state.compdb);
@@ -958,4 +958,5 @@ void ez_finish(void)
     free(g_state.owned_arrays);
     free(g_state.cwd);
     memset(&g_state, 0, sizeof(g_state));
+    return rc;
 }

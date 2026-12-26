@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "build/compdb.h"
 #include "core/util.h"
 
@@ -5,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void write_json_string(FILE *fp, const char *s)
 {
@@ -82,9 +85,20 @@ int ez_compdb_write(const EzCompDb *db, const char *out_dir, int verbose, int dr
         return -1;
     }
 
-    FILE *fp = fopen(path, "w");
+    char *temporary = ez_printf_alloc("%s.XXXXXX", path);
+    int fd = mkstemp(temporary);
+    if (fd < 0) {
+        fprintf(stderr, "eazybuild: cannot create '%s': %s\n", temporary, strerror(errno));
+        free(temporary);
+        free(path);
+        return -1;
+    }
+    FILE *fp = fdopen(fd, "w");
     if (!fp) {
-        fprintf(stderr, "eazybuild: cannot write '%s': %s\n", path, strerror(errno));
+        fprintf(stderr, "eazybuild: cannot open '%s': %s\n", temporary, strerror(errno));
+        close(fd);
+        unlink(temporary);
+        free(temporary);
         free(path);
         return -1;
     }
@@ -112,13 +126,22 @@ int ez_compdb_write(const EzCompDb *db, const char *out_dir, int verbose, int dr
         fputc('\n', fp);
     }
     fputs("]\n", fp);
-    fclose(fp);
-
-    if (verbose) {
+    int write_failed = ferror(fp);
+    if (fclose(fp) != 0 || write_failed) {
+        fprintf(stderr, "eazybuild: cannot finish writing '%s'\n", path);
+        write_failed = 1;
+    } else if (rename(temporary, path) != 0) {
+        fprintf(stderr, "eazybuild: cannot replace '%s': %s\n", path, strerror(errno));
+        write_failed = 1;
+    }
+    if (write_failed) {
+        unlink(temporary);
+    } else if (verbose) {
         fprintf(stdout, "[gen] %s\n", path);
     }
+    free(temporary);
     free(path);
-    return 0;
+    return write_failed ? -1 : 0;
 }
 
 void ez_compdb_free(EzCompDb *db)

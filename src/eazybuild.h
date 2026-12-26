@@ -149,6 +149,6 @@ int ez_shell(const char *command);
 void ez_init(const EzConfig *cfg);
 int ez_apply_cli(int argc, char **argv);
 int ez_run_main(void);
-void ez_finish(void);
+int ez_finish(void);
 
 #endif
