@@ -111,6 +111,8 @@ Supported `TargetKind` values:
 - `TARGET_STATIC_LIB` -> `<OUT_DIR>/lib<name>.a`
 - `TARGET_SHARED_LIB` -> `<OUT_DIR>/lib<name>.so` (compiled with `-fPIC`, linked with `-shared`)
 
+On macOS, shared libraries use `<OUT_DIR>/lib<name>.dylib` and `-dynamiclib`.
+
 Set `.out` to override the output path.
 
 List helpers:

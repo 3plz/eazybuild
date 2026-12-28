@@ -2,6 +2,8 @@
 Just a low-weight builder built with C and inspired by the Zig compiler. You can read the guide in [GUIDE.md](GUIDE.md).
 
 ## Build & Install
+On macOS, install the Xcode Command Line Tools (`xcode-select --install`) first.
+
 For first-time installation:
 ```bash
 git clone https://github.com/3plz/eazybuild.git

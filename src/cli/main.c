@@ -12,6 +12,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -185,11 +189,20 @@ static int locate_runtime_dir(const char *argv0, char *out_dir, size_t out_size)
 {
     char exe_path[PATH_MAX];
     int have_exe = 0;
+#if defined(__APPLE__)
+    char raw_path[PATH_MAX];
+    uint32_t raw_size = sizeof(raw_path);
+    if (_NSGetExecutablePath(raw_path, &raw_size) == 0 && realpath(raw_path, exe_path)) {
+        have_exe = 1;
+    }
+#else
     ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
     if (len > 0) {
         exe_path[len] = '\0';
         have_exe = 1;
-    } else if (realpath(argv0, exe_path)) {
+    }
+#endif
+    if (!have_exe && realpath(argv0, exe_path)) {
         have_exe = 1;
     }
 

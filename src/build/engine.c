@@ -259,7 +259,11 @@ static const char *resolve_output_path(Target *t)
         path = ez_printf_alloc("%s/lib%s.a", g_state.cfg.out_dir, t->name);
         break;
     case TARGET_SHARED_LIB:
+#if defined(__APPLE__)
+        path = ez_printf_alloc("%s/lib%s.dylib", g_state.cfg.out_dir, t->name);
+#else
         path = ez_printf_alloc("%s/lib%s.so", g_state.cfg.out_dir, t->name);
+#endif
         break;
     }
     t->resolved_out = own_string(path);
@@ -513,7 +517,11 @@ static void build_link_cmd(const Target *t, const char *out_path, const EzStrVec
 
     ez_strvec_push(link_cmd, g_state.cfg.compiler);
     if (t->kind == TARGET_SHARED_LIB) {
+#if defined(__APPLE__)
+        ez_strvec_push(link_cmd, "-dynamiclib");
+#else
         ez_strvec_push(link_cmd, "-shared");
+#endif
     }
     for (size_t i = 0; i < all_flags->count; i++) {
         if (is_link_flag(all_flags->items[i])) {
