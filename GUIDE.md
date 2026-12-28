@@ -20,6 +20,12 @@ PREFIX="$HOME/.local" eazybuild --release install
 
 If you do not have write permission for `PREFIX`, the `install` task uses `sudo` or `doas` in a single command.
 
+On Windows, use the MSYS2 **MSYS** shell with `gcc` and `base-devel` installed
+(`pacman -S gcc base-devel`). The same installation commands work there. This
+build depends on the MSYS2 runtime; native MinGW and MSVC are not supported.
+Use `-o /tmp/ez_boot.exe`, run `/tmp/ez_boot.exe`, and remove that `.exe`
+in the bootstrap commands above.
+
 ## Minimal `build.c`
 
 ```c
@@ -110,6 +116,8 @@ Supported `TargetKind` values:
 - `TARGET_EXE` -> `<OUT_DIR>/<name>`
 - `TARGET_STATIC_LIB` -> `<OUT_DIR>/lib<name>.a`
 - `TARGET_SHARED_LIB` -> `<OUT_DIR>/lib<name>.so` (compiled with `-fPIC`, linked with `-shared`)
+
+In MSYS2 and Cygwin, executable targets default to `<OUT_DIR>/<name>.exe`.
 
 Set `.out` to override the output path.
 

@@ -24,8 +24,13 @@
 #define EZ_RUNNER_DEP EZ_CACHE_DIR "/runner.d"
 #define EZ_RUNNER_SCRIPT EZ_CACHE_DIR "/runner-input.c"
 #define EZ_RUNNER_API EZ_CACHE_DIR "/runner-api.h"
+#if defined(__MSYS__) || defined(__CYGWIN__)
+#define EZ_RUNNER_BIN EZ_CACHE_DIR "/runner.exe"
+#define EZ_RUNNER_NEW EZ_CACHE_DIR "/runner.new.exe"
+#else
 #define EZ_RUNNER_BIN EZ_CACHE_DIR "/runner"
 #define EZ_RUNNER_NEW EZ_CACHE_DIR "/runner.new"
+#endif
 #define EZ_RUNNER_STAMP EZ_CACHE_DIR "/runner.cmd"
 
 typedef struct {

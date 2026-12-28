@@ -1,0 +1,41 @@
+name: Windows (MSYS2)
+
+on: [push, pull_request]
+
+jobs:
+  msys2:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          install: gcc base-devel
+      - name: Build, install, and exercise an external project
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          RUNNER_TEMP="$(cygpath -u "$RUNNER_TEMP")"
+          cc -std=c11 -O2 -Isrc src/cli/main.c src/core/util.c src/core/process.c -o eazybuild.exe
+          PREFIX="$RUNNER_TEMP/ez-install" ./eazybuild.exe --release install
+          cd "$RUNNER_TEMP"
+          mkdir ez-project
+          cd ez-project
+          cat > build.c <<'EOF'
+          #include <eazybuild.h>
+          #define PROJECT "hello"
+          #define JOBSCOUNT 2
+          EZ_TASK(build) {
+              Target app = { .name = PROJECT, .kind = TARGET_EXE,
+                             .sources = EZ_LIST("hello.c", "other.c") };
+              return build_target(&app);
+          }
+          EOF
+          printf 'int other(void); int main(void) { return other(); }\n' > hello.c
+          printf 'int other(void) { return 0; }\n' > other.c
+          "$RUNNER_TEMP/ez-install/bin/eazybuild.exe" --list
+          "$RUNNER_TEMP/ez-install/bin/eazybuild.exe" --plain
+          ./build/hello.exe
+          "$RUNNER_TEMP/ez-install/bin/eazybuild.exe" --plain
+          "$RUNNER_TEMP/ez-install/bin/eazybuild.exe" --clean
+          test ! -e build

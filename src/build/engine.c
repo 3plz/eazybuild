@@ -253,7 +253,11 @@ static const char *resolve_output_path(Target *t)
     char *path = NULL;
     switch (t->kind) {
     case TARGET_EXE:
+#if defined(__MSYS__) || defined(__CYGWIN__)
+        path = ez_printf_alloc("%s/%s.exe", g_state.cfg.out_dir, t->name);
+#else
         path = ez_printf_alloc("%s/%s", g_state.cfg.out_dir, t->name);
+#endif
         break;
     case TARGET_STATIC_LIB:
         path = ez_printf_alloc("%s/lib%s.a", g_state.cfg.out_dir, t->name);

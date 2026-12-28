@@ -16,10 +16,20 @@
 #define COMPILE_COMMANDS 1
 #define JOBSCOUNT nproc
 
+#if defined(__MSYS__) || defined(__CYGWIN__)
+#define APP_PATH OUT_DIR "/" PROJECT ".exe"
+#else
+#define APP_PATH OUT_DIR "/" PROJECT
+#endif
+
 EZ_TASK_DESC(build, "Build eazybuild binary")
 {
     const char *comp_flags[] = {"-Wall", "-Wextra", "-Werror", "-Wpedantic"};
+#if defined(__MSYS__) || defined(__CYGWIN__)
+    const char *debug_flags[] = {"-O0", "-g"};
+#else
     const char *debug_flags[] = {"-O0", "-g", "-fsanitize=address,undefined"};
+#endif
     const char *release_flags[] = {"-O3", "-flto", "-DNDEBUG"};
 
     Target app = {
@@ -30,7 +40,7 @@ EZ_TASK_DESC(build, "Build eazybuild binary")
         .flags = EZ_ARRAY(comp_flags),
         .debug_flags = EZ_ARRAY(debug_flags),
         .release_flags = EZ_ARRAY(release_flags),
-        .out = OUT_DIR "/" PROJECT,
+        .out = APP_PATH,
     };
 
     return build_target(&app);
@@ -41,7 +51,7 @@ EZ_TASK_DESC(run, "Build and run eazybuild (pass args after --)")
     if (ez_run_task("build") != 0) {
         return -1;
     }
-    return ez_exec_with_args(OUT_DIR "/" PROJECT);
+    return ez_exec_with_args(APP_PATH);
 }
 
 static int install_files_in(EzList files, const char *dst_dir)
@@ -180,7 +190,7 @@ static int run_elevated_install(const char *elevator, const char *prefix, EzList
     argv[idx++] = k_install_script;
     argv[idx++] = "eazybuild-install";
     argv[idx++] = prefix;
-    argv[idx++] = OUT_DIR "/" PROJECT;
+    argv[idx++] = APP_PATH;
     argv[idx++] = "src/eazybuild.h";
     for (size_t i = 0; i < core_files.count; i++) {
         argv[idx++] = core_files.items[i];
@@ -257,7 +267,7 @@ EZ_TASK_DESC(install, "Install eazybuild and eazybuild.h globally (override with
     if (ez_exec(EZ_LIST("install", "-d", bin_dir, inc_dir, share_core, share_build)) != 0) {
         return -1;
     }
-    if (ez_exec(EZ_LIST("install", "-m", "755", OUT_DIR "/" PROJECT, bin_dir)) != 0) {
+    if (ez_exec(EZ_LIST("install", "-m", "755", APP_PATH, bin_dir)) != 0) {
         return -1;
     }
     if (ez_exec(EZ_LIST("install", "-m", "644", "src/eazybuild.h", inc_dir)) != 0) {
